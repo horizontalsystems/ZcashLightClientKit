@@ -31,7 +31,7 @@ if useLocalFFI {
         .binaryTarget(
             name: "libzcashlc",
             url: "https://github.com/horizontalsystems/ZcashLightClientKit/releases/download/2.6.0-alpha.2-hs.1/libzcashlc.xcframework.zip",
-            checksum: "fe1bfd234f399fce9a9a261b3a1908c23d1d5114a49daedf26f2a458cf6c007e"
+            checksum: "48a3df77a904be8519d6af6a0ddc4bc26bf086b29042d5c4a5261dab4cb44d42"
         )
     )
     sdkDependencies.append("libzcashlc")
