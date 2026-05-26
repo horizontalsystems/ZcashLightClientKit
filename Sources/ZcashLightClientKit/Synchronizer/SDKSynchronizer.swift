@@ -423,6 +423,30 @@ public class SDKSynchronizer: Synchronizer {
         return proposal
     }
 
+    public func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: Recipient,
+        amount: Zatoshi,
+        memo: Memo?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal {
+        try throwIfUnprepared()
+
+        if case Recipient.transparent = recipient, memo != nil {
+            throw ZcashError.synchronizerSendMemoToTransparentAddress
+        }
+
+        let proposal = try await transactionEncoder.proposeTransfer(
+            accountUUID: accountUUID,
+            recipient: recipient.stringEncoded,
+            amount: amount,
+            memoBytes: memo?.asMemoBytes(),
+            zip317MarginalFee: zip317MarginalFee
+        )
+
+        return proposal
+    }
+
     public func proposeShielding(
         accountUUID: AccountUUID,
         shieldingThreshold: Zatoshi,
@@ -436,6 +460,24 @@ public class SDKSynchronizer: Synchronizer {
             shieldingThreshold: shieldingThreshold,
             memoBytes: memo.asMemoBytes(),
             transparentReceiver: transparentReceiver?.stringEncoded
+        )
+    }
+
+    public func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memo: Memo,
+        transparentReceiver: TransparentAddress? = nil,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal? {
+        try throwIfUnprepared()
+
+        return try await transactionEncoder.proposeShielding(
+            accountUUID: accountUUID,
+            shieldingThreshold: shieldingThreshold,
+            memoBytes: memo.asMemoBytes(),
+            transparentReceiver: transparentReceiver?.stringEncoded,
+            zip317MarginalFee: zip317MarginalFee
         )
     }
 
@@ -456,6 +498,25 @@ public class SDKSynchronizer: Synchronizer {
         }
     }
 
+    public func proposefulfillingPaymentURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal {
+        do {
+            try throwIfUnprepared()
+            return try await transactionEncoder.proposeFulfillingPaymentFromURI(
+                uri,
+                accountUUID: accountUUID,
+                zip317MarginalFee: zip317MarginalFee
+            )
+        } catch ZcashError.rustCreateToAddress(let error) {
+            throw ZcashError.rustProposeTransferFromURI(error)
+        } catch {
+            throw error
+        }
+    }
+
     public func createProposedTransactions(
         proposal: Proposal,
         spendingKey: UnifiedSpendingKey
@@ -463,6 +524,35 @@ public class SDKSynchronizer: Synchronizer {
         let transactions = try await broadcaster.createProposedTransactions(
             proposal: proposal,
             spendingKey: spendingKey
+        )
+
+        return submitTransactions(transactions)
+    }
+
+    public func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> AsyncThrowingStream<TransactionSubmitResult, Error> {
+        try await createProposedTransactions(
+            proposal: proposal,
+            spendingKey: spendingKey,
+            expiryHeightDelta: expiryHeightDelta,
+            zip317MarginalFee: ZcashSDK.defaultZip317MarginalFee
+        )
+    }
+
+    public func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> AsyncThrowingStream<TransactionSubmitResult, Error> {
+        let transactions = try await broadcaster.createProposedTransactions(
+            proposal: proposal,
+            spendingKey: spendingKey,
+            expiryHeightDelta: expiryHeightDelta,
+            zip317MarginalFee: zip317MarginalFee
         )
         
         return submitTransactions(transactions)
@@ -472,7 +562,7 @@ public class SDKSynchronizer: Synchronizer {
         var iterator = transactions.makeIterator()
         var submitFailed = false
         
-        return AsyncThrowingStream() {
+        return AsyncThrowingStream(unfolding: {
             guard let transaction = iterator.next() else { return nil }
 
             if submitFailed {
@@ -491,7 +581,7 @@ public class SDKSynchronizer: Synchronizer {
                     return TransactionSubmitResult.submitFailure(txId: transaction.rawID, code: code, description: message)
                 }
             }
-        }
+        })
     }
     
     public func createPCZTFromProposal(accountUUID: AccountUUID, proposal: Proposal) async throws -> Pczt {

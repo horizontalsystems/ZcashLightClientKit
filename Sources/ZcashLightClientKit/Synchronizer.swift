@@ -194,6 +194,14 @@ public protocol Synchronizer: AnyObject {
         memo: Memo?
     ) async throws -> Proposal
 
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: Recipient,
+        amount: Zatoshi,
+        memo: Memo?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal
+
     /// Creates a proposal for shielding any transparent funds received by the given account.
     ///
     /// - Parameter accountUUID: the account for which to shield funds.
@@ -216,6 +224,14 @@ public protocol Synchronizer: AnyObject {
         transparentReceiver: TransparentAddress?
     ) async throws -> Proposal?
 
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memo: Memo,
+        transparentReceiver: TransparentAddress?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal?
+
     /// Creates the transactions in the given proposal.
     ///
     /// - Parameter proposal: the proposal for which to create transactions.
@@ -232,6 +248,19 @@ public protocol Synchronizer: AnyObject {
         spendingKey: UnifiedSpendingKey
     ) async throws -> AsyncThrowingStream<TransactionSubmitResult, Error>
 
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> AsyncThrowingStream<TransactionSubmitResult, Error>
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> AsyncThrowingStream<TransactionSubmitResult, Error>
+
     /// Attempts to propose fulfilling a [ZIP-321](https://zips.z.cash/zip-0321) payment URI by spending from the ZIP 32 account with the given index.
     ///  - Parameter uri: a valid ZIP-321 payment URI
     ///  - Parameter accountUUID: the account providing spend authority.
@@ -241,6 +270,12 @@ public protocol Synchronizer: AnyObject {
     func proposefulfillingPaymentURI(
         _ uri: String,
         accountUUID: AccountUUID
+    ) async throws -> Proposal
+
+    func proposefulfillingPaymentURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
     ) async throws -> Proposal
 
     /// Creates a partially-created (unsigned without proofs) transaction from the given proposal.
@@ -613,6 +648,51 @@ private final class UnimplementedBroadcaster: Broadcaster {
 }
 
 public extension Synchronizer {
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: Recipient,
+        amount: Zatoshi,
+        memo: Memo?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal {
+        fatalError("Unimplemented")
+    }
+
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memo: Memo,
+        transparentReceiver: TransparentAddress?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal? {
+        fatalError("Unimplemented")
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> AsyncThrowingStream<TransactionSubmitResult, Error> {
+        fatalError("Unimplemented")
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> AsyncThrowingStream<TransactionSubmitResult, Error> {
+        fatalError("Unimplemented")
+    }
+
+    func proposefulfillingPaymentURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal {
+        fatalError("Unimplemented")
+    }
+
     /// Default implementation so adding `getTreeState(height:)` to the protocol is
     /// not a source-breaking change for downstream conformers. Conformers that have
     /// a lightwalletd connection (such as `SDKSynchronizer`) override this;
@@ -632,6 +712,37 @@ public extension Synchronizer {
 }
 
 public extension ClosureSynchronizer {
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: Recipient,
+        amount: Zatoshi,
+        memo: Memo?,
+        zip317MarginalFee: Zatoshi,
+        completion: @escaping (Result<Proposal, Error>) -> Void
+    ) {
+        fatalError("Unimplemented")
+    }
+
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memo: Memo,
+        transparentReceiver: TransparentAddress?,
+        zip317MarginalFee: Zatoshi,
+        completion: @escaping (Result<Proposal?, Error>) -> Void
+    ) {
+        fatalError("Unimplemented")
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        completion: @escaping (Result<AsyncThrowingStream<TransactionSubmitResult, Error>, Error>) -> Void
+    ) {
+        fatalError("Unimplemented")
+    }
+
     /// Default implementation so adding `broadcaster` to the protocol is not a
     /// source-breaking change for downstream conformers. Conformers with broadcast
     /// support override this; mocks, stubs, and alternate transports can fall
@@ -642,6 +753,42 @@ public extension ClosureSynchronizer {
 }
 
 public extension CombineSynchronizer {
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: Recipient,
+        amount: Zatoshi,
+        memo: Memo?,
+        zip317MarginalFee: Zatoshi
+    ) -> SinglePublisher<Proposal, Error> {
+        fatalError("Unimplemented")
+    }
+
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memo: Memo,
+        transparentReceiver: TransparentAddress?,
+        zip317MarginalFee: Zatoshi
+    ) -> SinglePublisher<Proposal?, Error> {
+        fatalError("Unimplemented")
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) -> SinglePublisher<AsyncThrowingStream<TransactionSubmitResult, Error>, Error> {
+        fatalError("Unimplemented")
+    }
+
+    func proposefulfillingPaymentURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
+    ) -> SinglePublisher<Proposal, Error> {
+        fatalError("Unimplemented")
+    }
+
     /// Default implementation so adding `broadcaster` to the protocol is not a
     /// source-breaking change for downstream conformers. Conformers with broadcast
     /// support override this; mocks, stubs, and alternate transports can fall

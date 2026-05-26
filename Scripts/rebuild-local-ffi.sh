@@ -94,7 +94,7 @@ fi
 
 # Incremental cargo build (fast for small changes!)
 # Cargo.toml is at the repo root, so we run cargo from there
-cargo build --target "$RUST_TARGET" --release
+RUSTUP_TOOLCHAIN=stable cargo build --target "$RUST_TARGET" --release
 
 # Path to built static library (target/ is at repo root)
 BUILT_LIB="target/$RUST_TARGET/release/libzcashlc.a"
@@ -117,6 +117,10 @@ cp BuildSupport/platform-Info.plist "$TEMP_FRAMEWORK/Info.plist"
 if [[ -d "target/Headers" ]]; then
     cp -R target/Headers/* "$TEMP_FRAMEWORK/Headers/"
 fi
+
+# Xcode 15+ warns or fails on unsigned local binary frameworks. Use an ad-hoc
+# signature for local development builds.
+codesign --force --sign - "$TEMP_FRAMEWORK"
 
 # Generate xcframework Info.plist describing only this slice
 VARIANT_ENTRY=""

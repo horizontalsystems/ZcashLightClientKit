@@ -23,6 +23,7 @@ transparent = { package = "zcash_transparent", version = "0.7", default-features
 zcash_address = { version = "0.11" }
 zcash_client_backend = { version = "0.22", features = [
     "lightwalletd-tonic-tls-webpki-roots",
+    "non-standard-fees",
     "orchard",
     "pczt",
     "tor",
@@ -106,3 +107,17 @@ crate-type = ["staticlib"]
 
 [profile.release]
 lto = true
+
+[patch.crates-io]
+equihash = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+f4jumble = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+pczt = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zcash_address = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zcash_client_backend = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zcash_client_sqlite = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zcash_encoding = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zcash_keys = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zcash_primitives = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zcash_protocol = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zcash_transparent = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }
+zip321 = { git = "https://github.com/horizontalsystems/librustzcash", branch = "hs/custom-fee-expiry-sdk-compatible" }

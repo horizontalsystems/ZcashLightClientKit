@@ -261,6 +261,14 @@ protocol ZcashRustBackendWelding {
         memo: MemoBytes?
     ) async throws -> FfiProposal
 
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        to address: String,
+        value: Int64,
+        memo: MemoBytes?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> FfiProposal
+
     /// Select transaction inputs, compute fees, and construct a proposal for a transaction
     /// that can then be authorized and made ready for submission to the network with
     /// `createProposedTransaction` from a valid [ZIP-321](https://zips.z.cash/zip-0321) Payment Request UR
@@ -271,6 +279,12 @@ protocol ZcashRustBackendWelding {
     func proposeTransferFromURI(
         _ uri: String,
         accountUUID: AccountUUID
+    ) async throws -> FfiProposal
+
+    func proposeTransferFromURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
     ) async throws -> FfiProposal
 
     /// Constructs a transaction proposal to shield all found UTXOs in data db for the given account,
@@ -294,6 +308,14 @@ protocol ZcashRustBackendWelding {
         transparentReceiver: String?
     ) async throws -> FfiProposal?
 
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        memo: MemoBytes?,
+        shieldingThreshold: Zatoshi,
+        transparentReceiver: String?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> FfiProposal?
+
     /// Creates a transaction from the given proposal.
     /// - Parameter proposal: the transaction proposal.
     /// - Parameter usk: `UnifiedSpendingKey` for the account that controls the funds to be spent.
@@ -301,6 +323,19 @@ protocol ZcashRustBackendWelding {
     func createProposedTransactions(
         proposal: FfiProposal,
         usk: UnifiedSpendingKey
+    ) async throws -> [Data]
+
+    func createProposedTransactions(
+        proposal: FfiProposal,
+        usk: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> [Data]
+
+    func createProposedTransactions(
+        proposal: FfiProposal,
+        usk: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
     ) async throws -> [Data]
 
     /// Creates a partially-created (unsigned without proofs) transaction from the given proposal.
@@ -400,4 +435,42 @@ protocol ZcashRustBackendWelding {
     
     /// Attempts to delete an account defined by UUID
     func deleteAccount(_ accountUUID: AccountUUID) async throws
+}
+
+extension ZcashRustBackendWelding {
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        to address: String,
+        value: Int64,
+        memo: MemoBytes?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> FfiProposal {
+        fatalError("Unimplemented")
+    }
+
+    func proposeTransferFromURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> FfiProposal {
+        fatalError("Unimplemented")
+    }
+
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        memo: MemoBytes?,
+        shieldingThreshold: Zatoshi,
+        transparentReceiver: String?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> FfiProposal? {
+        fatalError("Unimplemented")
+    }
+
+    func createProposedTransactions(
+        proposal: FfiProposal,
+        usk: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> [Data] {
+        fatalError("Unimplemented")
+    }
 }

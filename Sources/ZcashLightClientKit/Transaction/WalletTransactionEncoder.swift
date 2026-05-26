@@ -77,6 +77,24 @@ class WalletTransactionEncoder: TransactionEncoder {
         return Proposal(inner: proposal)
     }
 
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: String,
+        amount: Zatoshi,
+        memoBytes: MemoBytes?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal {
+        let proposal = try await rustBackend.proposeTransfer(
+            accountUUID: accountUUID,
+            to: recipient,
+            value: amount.amount,
+            memo: memoBytes,
+            zip317MarginalFee: zip317MarginalFee
+        )
+
+        return Proposal(inner: proposal)
+    }
+
     func proposeShielding(
         accountUUID: AccountUUID,
         shieldingThreshold: Zatoshi,
@@ -93,6 +111,24 @@ class WalletTransactionEncoder: TransactionEncoder {
         return Proposal(inner: proposal)
     }
 
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memoBytes: MemoBytes?,
+        transparentReceiver: String? = nil,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal? {
+        guard let proposal = try await rustBackend.proposeShielding(
+            accountUUID: accountUUID,
+            memo: memoBytes,
+            shieldingThreshold: shieldingThreshold,
+            transparentReceiver: transparentReceiver,
+            zip317MarginalFee: zip317MarginalFee
+        ) else { return nil }
+
+        return Proposal(inner: proposal)
+    }
+
     func proposeFulfillingPaymentFromURI(
         _ uri: String,
         accountUUID: AccountUUID
@@ -100,6 +136,19 @@ class WalletTransactionEncoder: TransactionEncoder {
         let proposal = try await rustBackend.proposeTransferFromURI(
             uri,
             accountUUID: accountUUID
+        )
+        return Proposal(inner: proposal)
+    }
+
+    func proposeFulfillingPaymentFromURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal {
+        let proposal = try await rustBackend.proposeTransferFromURI(
+            uri,
+            accountUUID: accountUUID,
+            zip317MarginalFee: zip317MarginalFee
         )
         return Proposal(inner: proposal)
     }
@@ -115,6 +164,39 @@ class WalletTransactionEncoder: TransactionEncoder {
         let txIds = try await rustBackend.createProposedTransactions(
             proposal: proposal.inner,
             usk: spendingKey
+        )
+
+        return try await fetchTransactionsForTxIds(txIds)
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> [ZcashTransaction.Overview] {
+        try await createProposedTransactions(
+            proposal: proposal,
+            spendingKey: spendingKey,
+            expiryHeightDelta: expiryHeightDelta,
+            zip317MarginalFee: ZcashSDK.defaultZip317MarginalFee
+        )
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> [ZcashTransaction.Overview] {
+        guard ensureParams(spend: self.spendParamsURL, output: self.outputParamsURL) else {
+            throw ZcashError.walletTransEncoderCreateTransactionMissingSaplingParams
+        }
+
+        let txIds = try await rustBackend.createProposedTransactions(
+            proposal: proposal.inner,
+            usk: spendingKey,
+            expiryHeightDelta: expiryHeightDelta,
+            zip317MarginalFee: zip317MarginalFee
         )
 
         return try await fetchTransactionsForTxIds(txIds)
