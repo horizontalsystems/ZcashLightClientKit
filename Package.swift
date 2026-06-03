@@ -30,8 +30,8 @@ if useLocalFFI {
     targets.append(
         .binaryTarget(
             name: "libzcashlc",
-            url: "https://github.com/zcash/zcash-swift-wallet-sdk/releases/download/2.6.0-alpha.2/libzcashlc.xcframework.zip",
-            checksum: "eab2e1be4b884b35af2333cd597a9570cff2a128dfb9d67a771451fefcd952e3"
+            url: "https://github.com/horizontalsystems/ZcashLightClientKit/releases/download/2.5.2-hs.1/libzcashlc.xcframework.zip",
+            checksum: "cafeef63a788162700ae08bfc3bcb9fdabb0a567534633a554190f894d5fbac7"
         )
     )
     sdkDependencies.append("libzcashlc")
