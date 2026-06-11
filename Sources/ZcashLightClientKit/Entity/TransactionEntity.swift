@@ -47,6 +47,7 @@ public enum ZcashTransaction {
 
         public let accountUUID: AccountUUID
         public var blockTime: TimeInterval?
+        public var createdAt: TimeInterval?
         public let expiryHeight: BlockHeight?
         public let fee: Zatoshi?
         public let index: Int?
@@ -189,6 +190,7 @@ extension ZcashTransaction.Overview {
             self.sentNoteCount = try row.get(Column.sentNoteCount)
             self.value = Zatoshi(try row.get(Column.value))
             self.isExpiredUmined = try row.get(Column.expiredUnmined)
+            self.createdAt = nil
             
             if let blockTime = try row.get(Column.blockTime) {
                 self.blockTime = TimeInterval(blockTime)

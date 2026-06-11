@@ -127,6 +127,25 @@ extension ClosureSDKSynchronizer: ClosureSynchronizer {
         }
     }
 
+    public func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: Recipient,
+        amount: Zatoshi,
+        memo: Memo?,
+        zip317MarginalFee: Zatoshi,
+        completion: @escaping (Result<Proposal, Error>) -> Void
+    ) {
+        AsyncToClosureGateway.executeThrowingAction(completion) {
+            try await self.synchronizer.proposeTransfer(
+                accountUUID: accountUUID,
+                recipient: recipient,
+                amount: amount,
+                memo: memo,
+                zip317MarginalFee: zip317MarginalFee
+            )
+        }
+    }
+
     public func proposeShielding(
         accountUUID: AccountUUID,
         shieldingThreshold: Zatoshi,
@@ -144,6 +163,25 @@ extension ClosureSDKSynchronizer: ClosureSynchronizer {
         }
     }
 
+    public func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memo: Memo,
+        transparentReceiver: TransparentAddress? = nil,
+        zip317MarginalFee: Zatoshi,
+        completion: @escaping (Result<Proposal?, Error>) -> Void
+    ) {
+        AsyncToClosureGateway.executeThrowingAction(completion) {
+            try await self.synchronizer.proposeShielding(
+                accountUUID: accountUUID,
+                shieldingThreshold: shieldingThreshold,
+                memo: memo,
+                transparentReceiver: transparentReceiver,
+                zip317MarginalFee: zip317MarginalFee
+            )
+        }
+    }
+
     public func createProposedTransactions(
         proposal: Proposal,
         spendingKey: UnifiedSpendingKey,
@@ -151,6 +189,21 @@ extension ClosureSDKSynchronizer: ClosureSynchronizer {
     ) {
         AsyncToClosureGateway.executeThrowingAction(completion) {
             try await self.synchronizer.createProposedTransactions(proposal: proposal, spendingKey: spendingKey)
+        }
+    }
+
+    public func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        completion: @escaping (Result<AsyncThrowingStream<TransactionSubmitResult, Error>, Error>) -> Void
+    ) {
+        AsyncToClosureGateway.executeThrowingAction(completion) {
+            try await self.synchronizer.createProposedTransactions(
+                proposal: proposal,
+                spendingKey: spendingKey,
+                expiryHeightDelta: expiryHeightDelta
+            )
         }
     }
 

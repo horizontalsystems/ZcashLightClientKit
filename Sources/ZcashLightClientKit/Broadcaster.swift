@@ -47,6 +47,19 @@ public protocol Broadcaster: AnyObject {
         spendingKey: UnifiedSpendingKey
     ) async throws -> [ZcashTransaction.Overview]
 
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> [ZcashTransaction.Overview]
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> [ZcashTransaction.Overview]
+
     /// Finalizes a PCZT that has been separately proven and signed,
     /// stores it in the wallet, and returns the resulting transactions
     /// without submitting them to the network.
@@ -75,4 +88,23 @@ public protocol Broadcaster: AnyObject {
         _ rawTransaction: Data,
         to endpoint: LightWalletEndpoint
     ) async throws
+}
+
+public extension Broadcaster {
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> [ZcashTransaction.Overview] {
+        fatalError("Unimplemented")
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> [ZcashTransaction.Overview] {
+        fatalError("Unimplemented")
+    }
 }

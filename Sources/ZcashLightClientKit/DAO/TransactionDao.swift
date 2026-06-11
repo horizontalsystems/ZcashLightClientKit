@@ -45,10 +45,16 @@ class TransactionSQLDAO: TransactionRepository {
         static let memo = SQLite.Expression<String>("memo")
     }
 
+    enum TransactionTable {
+        static let txid = SQLite.Expression<Blob>("txid")
+        static let created = SQLite.Expression<String?>("created")
+    }
+
     let dbProvider: ConnectionProvider
     
     private let blockDao: BlockSQLDAO
     private let transactionsView = View("v_transactions")
+    private let rawTransactionsTable = View("transactions")
     private let txOutputsView = View("v_tx_outputs")
     private let traceClosure: ((String) -> Void)?
     
@@ -97,6 +103,33 @@ class TransactionSQLDAO: TransactionRepository {
         
         return transactionsCopy
     }
+
+    @DBActor
+    func resolveCreatedAt(for transactions: [ZcashTransaction.Overview]) async throws -> [ZcashTransaction.Overview] {
+        guard !transactions.isEmpty else {
+            return transactions
+        }
+
+        let conn = try connection()
+        var transactionsCopy = transactions
+
+        for i in 0..<transactions.count {
+            let query = rawTransactionsTable
+                .select(TransactionTable.created)
+                .filter(TransactionTable.txid == Blob(bytes: transactions[i].rawID.bytes))
+                .limit(1)
+
+            let rawCreatedAt: String?
+            if let row = try conn.prepare(query).first(where: { _ in true }) {
+                rawCreatedAt = try row.get(TransactionTable.created)
+            } else {
+                rawCreatedAt = nil
+            }
+            transactionsCopy[i].createdAt = ZcashTransaction.Overview.createdAtTimeInterval(from: rawCreatedAt)
+        }
+
+        return transactionsCopy
+    }
     
     @DBActor
     func fetchTxidsWithMemoContaining(searchTerm: String) async throws -> [Data] {
@@ -143,7 +176,7 @@ class TransactionSQLDAO: TransactionRepository {
             .filter(ZcashTransaction.Overview.Column.rawID == Blob(bytes: rawID.bytes))
             .limit(1)
 
-        return try await execute(query) { try ZcashTransaction.Overview(row: $0) }
+        return try await executeTransactionOverview(query)
     }
 
     func find(offset: Int, limit: Int, kind: TransactionKind) async throws -> [ZcashTransaction.Overview] {
@@ -152,7 +185,7 @@ class TransactionSQLDAO: TransactionRepository {
             .filterQueryFor(kind: kind)
             .limit(limit, offset: offset)
 
-        let transactions: [ZcashTransaction.Overview] = try await execute(query) { try ZcashTransaction.Overview(row: $0) }
+        let transactions = try await executeTransactionOverviews(query)
 
         return try await resolveMissingBlockTimes(for: transactions)
     }
@@ -167,7 +200,7 @@ class TransactionSQLDAO: TransactionRepository {
             .filterQueryFor(kind: kind)
             .limit(limit)
 
-        return try await execute(query) { try ZcashTransaction.Overview(row: $0) }
+        return try await executeTransactionOverviews(query)
     }
 
     func find(from transaction: ZcashTransaction.Overview, limit: Int, kind: TransactionKind) async throws -> [ZcashTransaction.Overview] {
@@ -188,7 +221,7 @@ class TransactionSQLDAO: TransactionRepository {
             .filterQueryFor(kind: kind)
             .limit(limit)
         
-        return try await execute(query) { try ZcashTransaction.Overview(row: $0) }
+        return try await executeTransactionOverviews(query)
     }
 
     func findForResubmission(upTo: BlockHeight) async throws -> [ZcashTransaction.Overview] {
@@ -200,7 +233,7 @@ class TransactionSQLDAO: TransactionRepository {
             .filterQueryFor(kind: .sent)
             .limit(Int.max)
 
-        return try await execute(query) { try ZcashTransaction.Overview(row: $0) }
+        return try await executeTransactionOverviews(query)
     }
     
     func findReceived(offset: Int, limit: Int) async throws -> [ZcashTransaction.Overview] {
@@ -209,7 +242,7 @@ class TransactionSQLDAO: TransactionRepository {
             .order((ZcashTransaction.Overview.Column.minedHeight ?? BlockHeight.max).desc)
             .limit(limit, offset: offset)
 
-        return try await execute(query) { try ZcashTransaction.Overview(row: $0) }
+        return try await executeTransactionOverviews(query)
     }
 
     func findSent(offset: Int, limit: Int) async throws -> [ZcashTransaction.Overview] {
@@ -218,7 +251,7 @@ class TransactionSQLDAO: TransactionRepository {
             .order((ZcashTransaction.Overview.Column.minedHeight ?? BlockHeight.max).desc)
             .limit(limit, offset: offset)
 
-        return try await execute(query) { try ZcashTransaction.Overview(row: $0) }
+        return try await executeTransactionOverviews(query)
     }
 
     func findPendingTransactions(latestHeight: BlockHeight, offset: Int, limit: Int) async throws -> [ZcashTransaction.Overview] {
@@ -227,7 +260,7 @@ class TransactionSQLDAO: TransactionRepository {
             .order((ZcashTransaction.Overview.Column.minedHeight ?? BlockHeight.max).desc)
             .limit(limit, offset: offset)
 
-        return try await execute(query) { try ZcashTransaction.Overview(row: $0) }
+        return try await executeTransactionOverviews(query)
     }
 
     func findMemos(for rawID: Data) async throws -> [Memo] {
@@ -262,6 +295,24 @@ class TransactionSQLDAO: TransactionRepository {
         }
         
         return entity
+    }
+
+    private func executeTransactionOverview(_ query: View) async throws -> ZcashTransaction.Overview {
+        let transactions = try await executeTransactionOverviews(query)
+
+        guard let transaction = transactions.first else {
+            throw ZcashError.transactionRepositoryEntityNotFound
+        }
+
+        return transaction
+    }
+
+    private func executeTransactionOverviews(_ query: View) async throws -> [ZcashTransaction.Overview] {
+        let transactions: [ZcashTransaction.Overview] = try await execute(query) {
+            try ZcashTransaction.Overview(row: $0)
+        }
+
+        return try await resolveCreatedAt(for: transactions)
     }
 
     @DBActor

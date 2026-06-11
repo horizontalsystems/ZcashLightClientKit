@@ -81,6 +81,7 @@ else
     make xcframework
     cd ..
     mkdir -p LocalPackages
+    rm -rf "$XCFRAMEWORK_DIR"
     cp -R BuildSupport/products/libzcashlc.xcframework "$XCFRAMEWORK_DIR"
 fi
 

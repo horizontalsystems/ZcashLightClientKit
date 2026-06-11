@@ -35,6 +35,14 @@ protocol TransactionEncoder {
         memoBytes: MemoBytes?
     ) async throws -> Proposal
 
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: String,
+        amount: Zatoshi,
+        memoBytes: MemoBytes?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal
+
     /// Creates a proposal for shielding any transparent funds received by the given account.
     ///
     /// - Parameter accountUUID:the account from which to shield funds.
@@ -57,6 +65,14 @@ protocol TransactionEncoder {
         transparentReceiver: String?
     ) async throws -> Proposal?
 
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memoBytes: MemoBytes?,
+        transparentReceiver: String?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal?
+
     /// Creates the transactions in the given proposal.
     ///
     /// - Parameter proposal: the proposal for which to create transactions.
@@ -70,6 +86,19 @@ protocol TransactionEncoder {
     func createProposedTransactions(
         proposal: Proposal,
         spendingKey: UnifiedSpendingKey
+    ) async throws -> [ZcashTransaction.Overview]
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> [ZcashTransaction.Overview]
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
     ) async throws -> [ZcashTransaction.Overview]
 
     /// Creates a transaction proposal to fulfill a [ZIP-321](https://zips.z.cash/zip-0321), throwing an exception whenever things are missing. When the provided wallet implementation
@@ -87,6 +116,12 @@ protocol TransactionEncoder {
         accountUUID: AccountUUID
     ) async throws -> Proposal
 
+    func proposeFulfillingPaymentFromURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal
+
     /// submits a transaction to the Zcash peer-to-peer network.
     /// - Parameter transaction: a transaction overview
     func submit(transaction: EncodedTransaction) async throws
@@ -96,4 +131,51 @@ protocol TransactionEncoder {
     func fetchTransactionsForTxIds(_ txIds: [Data]) async throws -> [ZcashTransaction.Overview]
     
     func closeDBConnection()
+}
+
+extension TransactionEncoder {
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: String,
+        amount: Zatoshi,
+        memoBytes: MemoBytes?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal {
+        fatalError("Unimplemented")
+    }
+
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memoBytes: MemoBytes?,
+        transparentReceiver: String?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal? {
+        fatalError("Unimplemented")
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> [ZcashTransaction.Overview] {
+        fatalError("Unimplemented")
+    }
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> [ZcashTransaction.Overview] {
+        fatalError("Unimplemented")
+    }
+
+    func proposeFulfillingPaymentFromURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> Proposal {
+        fatalError("Unimplemented")
+    }
 }

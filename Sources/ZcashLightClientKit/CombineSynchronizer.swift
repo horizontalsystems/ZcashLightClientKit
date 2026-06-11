@@ -54,6 +54,14 @@ public protocol CombineSynchronizer {
         memo: Memo?
     ) -> SinglePublisher<Proposal, Error>
 
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: Recipient,
+        amount: Zatoshi,
+        memo: Memo?,
+        zip317MarginalFee: Zatoshi
+    ) -> SinglePublisher<Proposal, Error>
+
     /// Creates a proposal for shielding any transparent funds received by the given account.
     ///
     /// - Parameter accountUUID: the account from which to shield funds.
@@ -76,6 +84,14 @@ public protocol CombineSynchronizer {
         transparentReceiver: TransparentAddress?
     ) -> SinglePublisher<Proposal?, Error>
 
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memo: Memo,
+        transparentReceiver: TransparentAddress?,
+        zip317MarginalFee: Zatoshi
+    ) -> SinglePublisher<Proposal?, Error>
+
     /// Creates the transactions in the given proposal.
     ///
     /// - Parameter proposal: the proposal for which to create transactions.
@@ -90,6 +106,12 @@ public protocol CombineSynchronizer {
     func createProposedTransactions(
         proposal: Proposal,
         spendingKey: UnifiedSpendingKey
+    ) -> SinglePublisher<AsyncThrowingStream<TransactionSubmitResult, Error>, Error>
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
     ) -> SinglePublisher<AsyncThrowingStream<TransactionSubmitResult, Error>, Error>
 
     func createPCZTFromProposal(
@@ -117,6 +139,12 @@ public protocol CombineSynchronizer {
     func proposefulfillingPaymentURI(
         _ uri: String,
         accountUUID: AccountUUID
+    ) -> SinglePublisher<Proposal, Error>
+
+    func proposefulfillingPaymentURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
     ) -> SinglePublisher<Proposal, Error>
 
     func listAccounts() -> SinglePublisher<[Account], Error>

@@ -315,6 +315,38 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
     }
 
     @DBActor
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        to address: String,
+        value: Int64,
+        memo: MemoBytes?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> FfiProposal {
+        let proposal = zcashlc_propose_transfer_with_fee(
+            dbData.0,
+            dbData.1,
+            accountUUID.id,
+            [CChar](address.utf8CString),
+            value,
+            memo?.bytes,
+            networkType.networkId,
+            confirmationsPolicy.toBackend(),
+            zip317MarginalFee.amount
+        )
+
+        guard let proposal else {
+            throw ZcashError.rustCreateToAddress(lastErrorMessage(fallback: "`proposeTransfer` failed with unknown error"))
+        }
+
+        defer { zcashlc_free_boxed_slice(proposal) }
+
+        return try FfiProposal(serializedBytes: Data(
+            bytes: proposal.pointee.ptr,
+            count: Int(proposal.pointee.len)
+        ))
+    }
+
+    @DBActor
     func proposeTransferFromURI(
         _ uri: String,
         accountUUID: AccountUUID
@@ -326,6 +358,34 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
             [CChar](uri.utf8CString),
             networkType.networkId,
             confirmationsPolicy.toBackend()
+        )
+
+        guard let proposal else {
+            throw ZcashError.rustCreateToAddress(lastErrorMessage(fallback: "`proposeTransfer` failed with unknown error"))
+        }
+
+        defer { zcashlc_free_boxed_slice(proposal) }
+
+        return try FfiProposal(serializedBytes: Data(
+            bytes: proposal.pointee.ptr,
+            count: Int(proposal.pointee.len)
+        ))
+    }
+
+    @DBActor
+    func proposeTransferFromURI(
+        _ uri: String,
+        accountUUID: AccountUUID,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> FfiProposal {
+        let proposal = zcashlc_propose_transfer_from_uri_with_fee(
+            dbData.0,
+            dbData.1,
+            accountUUID.id,
+            [CChar](uri.utf8CString),
+            networkType.networkId,
+            confirmationsPolicy.toBackend(),
+            zip317MarginalFee.amount
         )
 
         guard let proposal else {
@@ -1126,6 +1186,101 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
                     outputParamsPath.0,
                     outputParamsPath.1,
                     networkType.networkId
+                )
+            }
+        }
+
+        guard let txIdsPtr else {
+            throw ZcashError.rustCreateToAddress(lastErrorMessage(fallback: "`createToAddress` failed with unknown error"))
+        }
+
+        defer { zcashlc_free_txids(txIdsPtr) }
+
+        var txIds: [Data] = []
+
+        for i in (0 ..< Int(txIdsPtr.pointee.len)) {
+            let txId = FfiTxId(tuple: txIdsPtr.pointee.ptr.advanced(by: i).pointee)
+            txIds.append(Data(txId.array))
+        }
+
+        return txIds
+    }
+
+    @DBActor
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        memo: MemoBytes?,
+        shieldingThreshold: Zatoshi,
+        transparentReceiver: String?,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> FfiProposal? {
+        let proposal = zcashlc_propose_shielding_with_fee(
+            dbData.0,
+            dbData.1,
+            accountUUID.id,
+            memo?.bytes,
+            UInt64(shieldingThreshold.amount),
+            transparentReceiver.map { [CChar]($0.utf8CString) },
+            networkType.networkId,
+            shieldingConfirmationsPolicy.toBackend(),
+            zip317MarginalFee.amount
+        )
+
+        guard let proposal else {
+            throw ZcashError.rustShieldFunds(lastErrorMessage(fallback: "Failed with nil proposal."))
+        }
+
+        defer { zcashlc_free_boxed_slice(proposal) }
+
+        guard proposal.pointee.ptr != nil else {
+            return nil
+        }
+
+        return try FfiProposal(serializedBytes: Data(
+            bytes: proposal.pointee.ptr,
+            count: Int(proposal.pointee.len)
+        ))
+    }
+
+    @DBActor
+    func createProposedTransactions(
+        proposal: FfiProposal,
+        usk: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32
+    ) async throws -> [Data] {
+        try await createProposedTransactions(
+            proposal: proposal,
+            usk: usk,
+            expiryHeightDelta: expiryHeightDelta,
+            zip317MarginalFee: ZcashSDK.defaultZip317MarginalFee
+        )
+    }
+
+    @DBActor
+    func createProposedTransactions(
+        proposal: FfiProposal,
+        usk: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
+        zip317MarginalFee: Zatoshi
+    ) async throws -> [Data] {
+        let proposalBytes = try proposal.serializedData(partial: false).bytes
+
+        let txIdsPtr = proposalBytes.withUnsafeBufferPointer { proposalPtr in
+            usk.bytes.withUnsafeBufferPointer { uskPtr in
+                zcashlc_create_proposed_transactions_with_expiry_and_fee(
+                    dbData.0,
+                    dbData.1,
+                    proposalPtr.baseAddress,
+                    UInt(proposalBytes.count),
+                    uskPtr.baseAddress,
+                    UInt(usk.bytes.count),
+                    spendParamsPath.0,
+                    spendParamsPath.1,
+                    outputParamsPath.0,
+                    outputParamsPath.1,
+                    networkType.networkId,
+                    expiryHeightDelta,
+                    zip317MarginalFee.amount
                 )
             }
         }

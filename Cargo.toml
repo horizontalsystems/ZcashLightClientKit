@@ -23,6 +23,7 @@ transparent = { package = "zcash_transparent", version = "0.8", default-features
 zcash_address = { version = "0.12" }
 zcash_client_backend = { version = "0.23", features = [
     "lightwalletd-tonic-tls-webpki-roots",
+    "non-standard-fees",
     "orchard",
     "pczt",
     "tor",
@@ -106,3 +107,17 @@ crate-type = ["staticlib"]
 
 [profile.release]
 lto = true
+
+[patch.crates-io]
+equihash = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+f4jumble = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+pczt = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zcash_address = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zcash_client_backend = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zcash_client_sqlite = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zcash_encoding = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zcash_keys = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zcash_primitives = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zcash_protocol = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zcash_transparent = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }
+zip321 = { git = "https://github.com/horizontalsystems/librustzcash", rev = "0504cabe37dfcb151b96c2e34eab211805396c17" }

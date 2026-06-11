@@ -7,7 +7,10 @@ import Foundation
 // the SDK builds against the locally-built FFI instead of the pre-built binary
 // from GitHub Releases. Run `rm -rf LocalPackages` to switch back.
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
-let useLocalFFI = FileManager.default.fileExists(atPath: packageDir + "/LocalPackages/Package.swift")
+let currentDir = FileManager.default.currentDirectoryPath
+let useLocalFFI =
+    FileManager.default.fileExists(atPath: packageDir + "/LocalPackages/Package.swift") ||
+    FileManager.default.fileExists(atPath: currentDir + "/LocalPackages/Package.swift")
 
 var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/grpc/grpc-swift.git", from: "1.24.2"),
@@ -30,8 +33,8 @@ if useLocalFFI {
     targets.append(
         .binaryTarget(
             name: "libzcashlc",
-            url: "https://github.com/zcash/zcash-swift-wallet-sdk/releases/download/2.6.0-alpha.4/libzcashlc.xcframework.zip",
-            checksum: "1002bc05ad71eb1e154141bcf48fc848c3d8e7c8fc2d0ce537d7bf34d025f7d3"
+            url: "https://github.com/horizontalsystems/ZcashLightClientKit/releases/download/2.6.0-alpha.4-hs.1/libzcashlc.xcframework.zip",
+            checksum: "b0e653ebb60e424aa68daa5438503b6048967f446b7978927ccd8f2467e2d7b7"
         )
     )
     sdkDependencies.append("libzcashlc")

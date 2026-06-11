@@ -6,6 +6,8 @@
 //
 
 import Foundation
+import libzcashlc
+
 public protocol ZcashNetwork {
     var networkType: NetworkType { get }
     var constants: NetworkConstants.Type { get }
@@ -81,9 +83,12 @@ public enum ZcashSDK {
     /// The theoretical maximum number of blocks in a reorg, due to other bottlenecks in the protocol design.
     public static let maxReorgSize = 100
 
-    /// The amount of blocks ahead of the current height where new transactions are set to expire. This value is controlled
-    /// by the rust backend but it is helpful to know what it is set to and should be kept in sync.
-    public static let expiryOffset = 20
+    public static let defaultTxExpiryDelta = UInt32(zcashlc_default_tx_expiry_delta())
+
+    public static let defaultZip317MarginalFee = Zatoshi(zcashlc_default_zip317_marginal_fee())
+
+    /// The amount of blocks ahead of the current height where new transactions are set to expire.
+    public static let expiryOffset = Int(defaultTxExpiryDelta)
 
     // MARK: Defaults
 

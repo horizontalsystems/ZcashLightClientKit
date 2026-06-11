@@ -57,6 +57,15 @@ public protocol ClosureSynchronizer {
         completion: @escaping (Result<Proposal, Error>) -> Void
     )
 
+    func proposeTransfer(
+        accountUUID: AccountUUID,
+        recipient: Recipient,
+        amount: Zatoshi,
+        memo: Memo?,
+        zip317MarginalFee: Zatoshi,
+        completion: @escaping (Result<Proposal, Error>) -> Void
+    )
+
     /// Creates a proposal for shielding any transparent funds received by the given account.
     ///
     /// - Parameter accountUUID: the account from which to shield funds.
@@ -80,6 +89,15 @@ public protocol ClosureSynchronizer {
         completion: @escaping (Result<Proposal?, Error>) -> Void
     )
 
+    func proposeShielding(
+        accountUUID: AccountUUID,
+        shieldingThreshold: Zatoshi,
+        memo: Memo,
+        transparentReceiver: TransparentAddress?,
+        zip317MarginalFee: Zatoshi,
+        completion: @escaping (Result<Proposal?, Error>) -> Void
+    )
+
     /// Creates the transactions in the given proposal.
     ///
     /// - Parameter proposal: the proposal for which to create transactions.
@@ -94,6 +112,13 @@ public protocol ClosureSynchronizer {
     func createProposedTransactions(
         proposal: Proposal,
         spendingKey: UnifiedSpendingKey,
+        completion: @escaping (Result<AsyncThrowingStream<TransactionSubmitResult, Error>, Error>) -> Void
+    )
+
+    func createProposedTransactions(
+        proposal: Proposal,
+        spendingKey: UnifiedSpendingKey,
+        expiryHeightDelta: UInt32,
         completion: @escaping (Result<AsyncThrowingStream<TransactionSubmitResult, Error>, Error>) -> Void
     )
 

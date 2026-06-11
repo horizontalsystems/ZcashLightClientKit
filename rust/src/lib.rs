@@ -46,17 +46,22 @@ use zcash_client_backend::{
         scanning::ScanPriority,
         wallet::{
             self, SpendingKeys, create_pczt_from_proposal, create_proposed_transactions,
+            create_proposed_transactions_with_expiry_delta as create_backend_proposed_transactions_with_expiry_delta,
             decrypt_and_store_transaction, extract_and_store_transaction_from_pczt,
             input_selection::GreedyInputSelector, propose_send_max_transfer, propose_shielding,
             propose_transfer,
         },
     },
     encoding::AddressCodec,
-    fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, zip317::MultiOutputChangeStrategy},
+    fees::{
+        DustOutputPolicy, SplitPolicy, StandardFeeRule,
+        zip317::{MultiOutputChangeStrategy, Zip317FeeRule},
+    },
     keys::{
         DecodingError, Era, ReceiverRequirement, ReceiverRequirementError, UnifiedAddressRequest,
         UnifiedFullViewingKey, UnifiedSpendingKey,
     },
+    proposal::{Proposal as TransactionProposal, ProposalError},
     proto::{proposal::Proposal, service::TreeState},
     tor::http::{HttpError, cryptex},
     wallet::{Exposure, GapMetadata, NoteId, OvkPolicy, WalletTransparentOutput},
@@ -72,7 +77,9 @@ use zcash_client_sqlite::{
 use zcash_primitives::{
     block::BlockHash,
     merkle_tree::HashSer,
-    transaction::{Transaction, TxId},
+    transaction::{
+        Transaction, TxId, builder::DEFAULT_TX_EXPIRY_DELTA, fees::zip317 as prim_zip317,
+    },
 };
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
@@ -82,7 +89,7 @@ use zcash_protocol::{
         Network::{MainNetwork, TestNetwork},
     },
     memo::MemoBytes,
-    value::{ZatBalance, Zatoshis},
+    value::{BalanceError, ZatBalance, Zatoshis},
 };
 use zcash_script::script;
 use zip32::fingerprint::SeedFingerprint;
@@ -2078,15 +2085,19 @@ pub unsafe extern "C" fn zcashlc_decrypt_and_store_transaction(
     unwrap_exc_or(res, -1)
 }
 
-fn zip317_helper<DbT>(
+fn zip317_helper_with_fee_rule<DbT, FeeRuleT>(
     change_memo: Option<MemoBytes>,
+    fee_rule: FeeRuleT,
 ) -> (
-    MultiOutputChangeStrategy<StandardFeeRule, DbT>,
+    MultiOutputChangeStrategy<FeeRuleT, DbT>,
     GreedyInputSelector<DbT>,
-) {
+)
+where
+    FeeRuleT: Zip317FeeRule + Clone,
+{
     (
         MultiOutputChangeStrategy::new(
-            StandardFeeRule::Zip317,
+            fee_rule,
             change_memo,
             ShieldedProtocol::Orchard,
             DustOutputPolicy::default(),
@@ -2097,6 +2108,112 @@ fn zip317_helper<DbT>(
         ),
         GreedyInputSelector::new(),
     )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zcashlc_default_tx_expiry_delta() -> u32 {
+    DEFAULT_TX_EXPIRY_DELTA
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zcashlc_default_zip317_marginal_fee() -> i64 {
+    prim_zip317::MARGINAL_FEE.into_u64() as i64
+}
+
+fn zip317_fee_rule_from_marginal_fee(marginal_fee: i64) -> anyhow::Result<prim_zip317::FeeRule> {
+    if marginal_fee <= 0 {
+        Ok(prim_zip317::FeeRule::standard())
+    } else {
+        let marginal_fee = Zatoshis::from_nonnegative_i64(marginal_fee)
+            .map_err(|_| anyhow!("Invalid ZIP-317 marginal fee, out of range"))?;
+
+        prim_zip317::FeeRule::non_standard(
+            marginal_fee,
+            prim_zip317::GRACE_ACTIONS,
+            prim_zip317::P2PKH_STANDARD_INPUT_SIZE,
+            prim_zip317::P2PKH_STANDARD_OUTPUT_SIZE,
+        )
+        .ok_or_else(|| anyhow!("Unable to construct ZIP-317 fee rule"))
+    }
+}
+
+fn proposal_with_fee_rule<OldFeeRuleT, NewFeeRuleT, NoteRef: Clone>(
+    proposal: &TransactionProposal<OldFeeRuleT, NoteRef>,
+    fee_rule: NewFeeRuleT,
+) -> Result<TransactionProposal<NewFeeRuleT, NoteRef>, ProposalError> {
+    TransactionProposal::multi_step(
+        fee_rule,
+        proposal.min_target_height(),
+        proposal.steps().clone(),
+    )
+}
+
+fn encode_proposal_as_standard<FeeRuleT, NoteRef: Clone>(
+    proposal: &TransactionProposal<FeeRuleT, NoteRef>,
+) -> Result<Vec<u8>, ProposalError> {
+    let proposal = proposal_with_fee_rule(proposal, StandardFeeRule::Zip317)?;
+    Ok(Proposal::from_standard_proposal(&proposal).encode_to_vec())
+}
+
+unsafe fn propose_transfer_with_fee_rule<FeeRuleT>(
+    db_data: *const u8,
+    db_data_len: usize,
+    account_uuid_bytes: *const u8,
+    to: *const c_char,
+    value: i64,
+    memo: *const u8,
+    network_id: u32,
+    confirmations_policy: ffi::ConfirmationsPolicy,
+    fee_rule: FeeRuleT,
+) -> anyhow::Result<*mut ffi::BoxedSlice>
+where
+    FeeRuleT: Zip317FeeRule + Clone,
+    <FeeRuleT as zcash_primitives::transaction::fees::FeeRule>::Error:
+        From<BalanceError> + std::fmt::Display,
+{
+    let network = parse_network(network_id)?;
+    let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
+
+    let account_uuid = account_uuid_from_bytes(account_uuid_bytes)?;
+    let to = unsafe { CStr::from_ptr(to) }.to_str()?;
+    let value = Zatoshis::from_nonnegative_i64(value)
+        .map_err(|_| anyhow!("Invalid amount, out of range"))?;
+
+    let to: ZcashAddress = to
+        .parse()
+        .map_err(|e| anyhow!("Can't parse recipient address: {}", e))?;
+
+    let memo = if memo.is_null() {
+        Ok(None)
+    } else {
+        MemoBytes::from_bytes(unsafe { slice::from_raw_parts(memo, 512) })
+            .map(Some)
+            .map_err(|e| anyhow!("Invalid MemoBytes: {}", e))
+    }?;
+
+    let (change_strategy, input_selector) = zip317_helper_with_fee_rule(None, fee_rule);
+
+    let req = TransactionRequest::new(vec![
+        Payment::new(to, Some(value), memo, None, None, vec![])
+            .map_err(|e| anyhow!("Unable to construct payment: {}.", e))?,
+    ])
+    .map_err(|e| anyhow!("Error creating transaction request: {:?}", e))?;
+
+    let proposal = propose_transfer::<_, _, _, _, Infallible>(
+        &mut db_data,
+        &network,
+        account_uuid,
+        &input_selector,
+        &change_strategy,
+        req,
+        wallet::ConfirmationsPolicy::try_from(confirmations_policy)?,
+        None,
+    )
+    .map_err(|e| anyhow!("Error while sending funds: {}", e))?;
+
+    let encoded = encode_proposal_as_standard(&proposal)?;
+
+    Ok(ffi::BoxedSlice::some(encoded))
 }
 
 /// Select transaction inputs, compute fees, and construct a proposal for a transaction
@@ -2131,54 +2248,94 @@ pub unsafe extern "C" fn zcashlc_propose_transfer(
     network_id: u32,
     confirmations_policy: ffi::ConfirmationsPolicy,
 ) -> *mut ffi::BoxedSlice {
-    let res = catch_panic(|| {
-        let network = parse_network(network_id)?;
-        let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
-
-        let account_uuid = account_uuid_from_bytes(account_uuid_bytes)?;
-        let to = unsafe { CStr::from_ptr(to) }.to_str()?;
-        let value = Zatoshis::from_nonnegative_i64(value)
-            .map_err(|_| anyhow!("Invalid amount, out of range"))?;
-
-        let to: ZcashAddress = to
-            .parse()
-            .map_err(|e| anyhow!("Can't parse recipient address: {}", e))?;
-
-        let memo = if memo.is_null() {
-            Ok(None)
-        } else {
-            MemoBytes::from_bytes(unsafe { slice::from_raw_parts(memo, 512) })
-                .map(Some)
-                .map_err(|e| anyhow!("Invalid MemoBytes: {}", e))
-        }?;
-
-        let (change_strategy, input_selector) = zip317_helper(None);
-
-        let req = TransactionRequest::new(vec![
-            Payment::new(to, Some(value), memo, None, None, vec![])
-                .map_err(|e| anyhow!("Unable to construct payment: {}.", e))?,
-        ])
-        .map_err(|e| anyhow!("Error creating transaction request: {:?}", e))?;
-
-        let proposal = propose_transfer::<_, _, _, _, Infallible>(
-            &mut db_data,
-            &network,
-            account_uuid,
-            &input_selector,
-            &change_strategy,
-            req,
-            wallet::ConfirmationsPolicy::try_from(confirmations_policy)?,
-            None,
+    let res = catch_panic(|| unsafe {
+        propose_transfer_with_fee_rule(
+            db_data,
+            db_data_len,
+            account_uuid_bytes,
+            to,
+            value,
+            memo,
+            network_id,
+            confirmations_policy,
+            StandardFeeRule::Zip317,
         )
-        .map_err(|e| anyhow!("Error while sending funds: {}", e))?;
-
-        let encoded = Proposal::from_standard_proposal(&proposal).encode_to_vec();
-
-        Ok(ffi::BoxedSlice::some(encoded))
     });
     unwrap_exc_or_null(res)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zcashlc_propose_transfer_with_fee(
+    db_data: *const u8,
+    db_data_len: usize,
+    account_uuid_bytes: *const u8,
+    to: *const c_char,
+    value: i64,
+    memo: *const u8,
+    network_id: u32,
+    confirmations_policy: ffi::ConfirmationsPolicy,
+    zip317_marginal_fee: i64,
+) -> *mut ffi::BoxedSlice {
+    let res = catch_panic(|| {
+        let fee_rule = zip317_fee_rule_from_marginal_fee(zip317_marginal_fee)?;
+        unsafe {
+            propose_transfer_with_fee_rule(
+                db_data,
+                db_data_len,
+                account_uuid_bytes,
+                to,
+                value,
+                memo,
+                network_id,
+                confirmations_policy,
+                fee_rule,
+            )
+        }
+    });
+    unwrap_exc_or_null(res)
+}
+
+unsafe fn propose_transfer_from_uri_with_fee_rule<FeeRuleT>(
+    db_data: *const u8,
+    db_data_len: usize,
+    account_uuid_bytes: *const u8,
+    payment_uri: *const c_char,
+    network_id: u32,
+    confirmations_policy: ffi::ConfirmationsPolicy,
+    fee_rule: FeeRuleT,
+) -> anyhow::Result<*mut ffi::BoxedSlice>
+where
+    FeeRuleT: Zip317FeeRule + Clone,
+    <FeeRuleT as zcash_primitives::transaction::fees::FeeRule>::Error:
+        From<BalanceError> + std::fmt::Display,
+{
+    let network = parse_network(network_id)?;
+    let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
+
+    let account_uuid = account_uuid_from_bytes(account_uuid_bytes)?;
+    let payment_uri_str = unsafe { CStr::from_ptr(payment_uri) }.to_str()?;
+
+    let (change_strategy, input_selector) = zip317_helper_with_fee_rule(None, fee_rule);
+
+    let req = TransactionRequest::from_uri(payment_uri_str)
+        .map_err(|e| anyhow!("Error creating transaction request: {:?}", e))?;
+
+    let proposal = propose_transfer::<_, _, _, _, Infallible>(
+        &mut db_data,
+        &network,
+        account_uuid,
+        &input_selector,
+        &change_strategy,
+        req,
+        wallet::ConfirmationsPolicy::try_from(confirmations_policy)?,
+        None,
+    )
+    .map_err(|e| anyhow!("Error while sending funds: {}", e))?;
+
+    let encoded = encode_proposal_as_standard(&proposal)?;
+
+    Ok(ffi::BoxedSlice::some(encoded))
+}
 /// Selects all spendable transaction inputs, computes fees, and constructs a proposal for a transaction
 /// that can then be authorized and made ready for submission to the network with
 /// `zcashlc_create_proposed_transaction`.
@@ -2250,7 +2407,7 @@ pub unsafe extern "C" fn zcashlc_propose_send_max_transfer(
         )
         .map_err(|e| anyhow!("Error while sending funds: {}", e))?;
 
-        let encoded = Proposal::from_standard_proposal(&proposal).encode_to_vec();
+        let encoded = encode_proposal_as_standard(&proposal)?;
 
         Ok(ffi::BoxedSlice::some(encoded))
     });
@@ -2288,33 +2445,43 @@ pub unsafe extern "C" fn zcashlc_propose_transfer_from_uri(
     network_id: u32,
     confirmations_policy: ffi::ConfirmationsPolicy,
 ) -> *mut ffi::BoxedSlice {
-    let res = catch_panic(|| {
-        let network = parse_network(network_id)?;
-        let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
-
-        let account_uuid = account_uuid_from_bytes(account_uuid_bytes)?;
-        let payment_uri_str = unsafe { CStr::from_ptr(payment_uri) }.to_str()?;
-
-        let (change_strategy, input_selector) = zip317_helper(None);
-
-        let req = TransactionRequest::from_uri(payment_uri_str)
-            .map_err(|e| anyhow!("Error creating transaction request: {:?}", e))?;
-
-        let proposal = propose_transfer::<_, _, _, _, Infallible>(
-            &mut db_data,
-            &network,
-            account_uuid,
-            &input_selector,
-            &change_strategy,
-            req,
-            wallet::ConfirmationsPolicy::try_from(confirmations_policy)?,
-            None,
+    let res = catch_panic(|| unsafe {
+        propose_transfer_from_uri_with_fee_rule(
+            db_data,
+            db_data_len,
+            account_uuid_bytes,
+            payment_uri,
+            network_id,
+            confirmations_policy,
+            StandardFeeRule::Zip317,
         )
-        .map_err(|e| anyhow!("Error while sending funds: {}", e))?;
+    });
+    unwrap_exc_or_null(res)
+}
 
-        let encoded = Proposal::from_standard_proposal(&proposal).encode_to_vec();
-
-        Ok(ffi::BoxedSlice::some(encoded))
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zcashlc_propose_transfer_from_uri_with_fee(
+    db_data: *const u8,
+    db_data_len: usize,
+    account_uuid_bytes: *const u8,
+    payment_uri: *const c_char,
+    network_id: u32,
+    confirmations_policy: ffi::ConfirmationsPolicy,
+    zip317_marginal_fee: i64,
+) -> *mut ffi::BoxedSlice {
+    let res = catch_panic(|| {
+        let fee_rule = zip317_fee_rule_from_marginal_fee(zip317_marginal_fee)?;
+        unsafe {
+            propose_transfer_from_uri_with_fee_rule(
+                db_data,
+                db_data_len,
+                account_uuid_bytes,
+                payment_uri,
+                network_id,
+                confirmations_policy,
+                fee_rule,
+            )
+        }
     });
     unwrap_exc_or_null(res)
 }
@@ -2342,6 +2509,139 @@ pub unsafe extern "C" fn zcashlc_string_free(s: *mut c_char) {
         let s = unsafe { CString::from_raw(s) };
         drop(s);
     }
+}
+
+unsafe fn propose_shielding_with_fee_rule<FeeRuleT>(
+    db_data: *const u8,
+    db_data_len: usize,
+    account_uuid_bytes: *const u8,
+    memo: *const u8,
+    shielding_threshold: u64,
+    transparent_receiver: *const c_char,
+    network_id: u32,
+    confirmations_policy: ffi::ConfirmationsPolicy,
+    fee_rule: FeeRuleT,
+) -> anyhow::Result<*mut ffi::BoxedSlice>
+where
+    FeeRuleT: Zip317FeeRule + Clone,
+    <FeeRuleT as zcash_primitives::transaction::fees::FeeRule>::Error:
+        From<BalanceError> + std::fmt::Display,
+{
+    let network = parse_network(network_id)?;
+    let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
+
+    let account_uuid = account_uuid_from_bytes(account_uuid_bytes)?;
+
+    let memo_bytes = if memo.is_null() {
+        MemoBytes::empty()
+    } else {
+        MemoBytes::from_bytes(unsafe { slice::from_raw_parts(memo, 512) })
+            .map_err(|e| anyhow!("Invalid MemoBytes: {}", e))?
+    };
+
+    let shielding_threshold = Zatoshis::from_u64(shielding_threshold)
+        .map_err(|_| anyhow!("Invalid amount, out of range"))?;
+
+    let transparent_receiver = if transparent_receiver.is_null() {
+        Ok(None)
+    } else {
+        match Address::decode(
+            &network,
+            unsafe { CStr::from_ptr(transparent_receiver) }.to_str()?,
+        ) {
+            None => Err(anyhow!("Transparent receiver is for the wrong network")),
+            Some(addr) => match addr {
+                Address::Sapling(_) | Address::Unified(_) | Address::Tex(_) => {
+                    Err(anyhow!("Transparent receiver is not a transparent address"))
+                }
+                Address::Transparent(addr) => {
+                    if db_data
+                        .get_transparent_receivers(account_uuid, true, false)?
+                        .contains_key(&addr)
+                    {
+                        Ok(Some(addr))
+                    } else {
+                        Err(anyhow!("Transparent receiver does not belong to account"))
+                    }
+                }
+            },
+        }
+    }?;
+
+    let confirmations_policy = wallet::ConfirmationsPolicy::try_from(confirmations_policy)?;
+
+    let account_receivers = db_data
+        .get_target_and_anchor_heights(NonZeroU32::MIN)
+        .map_err(|e| anyhow!("Error while fetching anchor height: {}", e))
+        .and_then(|opt| {
+            opt.map(|(target, _)| target)
+                .ok_or_else(|| anyhow!("height not available; scan required."))
+        })
+        .and_then(|target_height| {
+            db_data
+                .get_transparent_balances(account_uuid, target_height, confirmations_policy)
+                .map_err(|e| {
+                    anyhow!(
+                        "Error while fetching transparent balances for {:?}: {}",
+                        account_uuid,
+                        e,
+                    )
+                })
+        })?;
+
+    let from_addrs: Vec<TransparentAddress> = match transparent_receiver {
+        Some(addr) => account_receivers
+            .get(&addr)
+            .and_then(|(_, balance)| {
+                (balance.spendable_value() >= shielding_threshold).then_some(addr)
+            })
+            .into_iter()
+            .collect(),
+        None => {
+            let (ephemeral, non_ephemeral): (Vec<_>, Vec<_>) = account_receivers
+                .into_iter()
+                .filter(|(_, (_, balance))| balance.spendable_value() >= shielding_threshold)
+                .partition(|(_, (origin, _))| {
+                    matches!(
+                        origin,
+                        TransparentKeyOrigin::Derived { scope } if *scope
+                            == TransparentKeyScope::EPHEMERAL
+                    )
+                });
+
+            if non_ephemeral.is_empty() {
+                ephemeral
+                    .into_iter()
+                    .take(1)
+                    .map(|(addr, _)| addr)
+                    .collect()
+            } else {
+                non_ephemeral.into_iter().map(|(addr, _)| addr).collect()
+            }
+        }
+    };
+
+    if from_addrs.is_empty() {
+        return Ok(ffi::BoxedSlice::none());
+    };
+
+    let (change_strategy, input_selector) = zip317_helper_with_fee_rule(Some(memo_bytes), fee_rule);
+    let proposal = propose_shielding::<_, _, _, _, Infallible>(
+        &mut db_data,
+        &network,
+        &input_selector,
+        &change_strategy,
+        shielding_threshold,
+        &from_addrs,
+        account_uuid,
+        confirmations_policy,
+        TransparentOutputFilter::All,
+    )
+    .map_err(|e| anyhow!("Error while shielding transaction: {}", e))?;
+
+    let encoded = encode_proposal_as_standard(&proposal)?;
+
+    Ok(ffi::BoxedSlice::some(encoded))
 }
 
 /// Select transaction inputs, compute fees, and construct a proposal for a shielding
@@ -2396,132 +2696,49 @@ pub unsafe extern "C" fn zcashlc_propose_shielding(
     network_id: u32,
     confirmations_policy: ffi::ConfirmationsPolicy,
 ) -> *mut ffi::BoxedSlice {
-    let res = catch_panic(|| {
-        let network = parse_network(network_id)?;
-        let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
-
-        let account_uuid = account_uuid_from_bytes(account_uuid_bytes)?;
-
-        let memo_bytes = if memo.is_null() {
-            MemoBytes::empty()
-        } else {
-            MemoBytes::from_bytes(unsafe { slice::from_raw_parts(memo, 512) })
-                .map_err(|e| anyhow!("Invalid MemoBytes: {}", e))?
-        };
-
-        let shielding_threshold = Zatoshis::from_u64(shielding_threshold)
-            .map_err(|_| anyhow!("Invalid amount, out of range"))?;
-
-        let transparent_receiver = if transparent_receiver.is_null() {
-            Ok(None)
-        } else {
-            match Address::decode(
-                &network,
-                unsafe { CStr::from_ptr(transparent_receiver) }.to_str()?,
-            ) {
-                None => Err(anyhow!("Transparent receiver is for the wrong network")),
-                Some(addr) => match addr {
-                    Address::Sapling(_) | Address::Unified(_) | Address::Tex(_) => {
-                        Err(anyhow!("Transparent receiver is not a transparent address"))
-                    }
-                    Address::Transparent(addr) => {
-                        // Zashi does not support standalone keys, so we do not request standalone receivers.
-                        if db_data
-                            .get_transparent_receivers(account_uuid, true, false)?
-                            .contains_key(&addr)
-                        {
-                            Ok(Some(addr))
-                        } else {
-                            Err(anyhow!("Transparent receiver does not belong to account"))
-                        }
-                    }
-                },
-            }
-        }?;
-
-        let confirmations_policy = wallet::ConfirmationsPolicy::try_from(confirmations_policy)?;
-
-        let account_receivers = db_data
-            .get_target_and_anchor_heights(NonZeroU32::MIN)
-            .map_err(|e| anyhow!("Error while fetching anchor height: {}", e))
-            .and_then(|opt| {
-                opt.map(|(target, _)| target) // Include unconfirmed funds.
-                    .ok_or_else(|| anyhow!("height not available; scan required."))
-            })
-            .and_then(|target_height| {
-                db_data
-                    .get_transparent_balances(account_uuid, target_height, confirmations_policy)
-                    .map_err(|e| {
-                        anyhow!(
-                            "Error while fetching transparent balances for {:?}: {}",
-                            account_uuid,
-                            e,
-                        )
-                    })
-            })?;
-
-        // If a specific address is specified, or balance only exists for one address, select the
-        // value for that address.
-        //
-        // Otherwise, if there are any non-ephemeral addresses, select value for all those
-        // addresses. See the warnings associated with the documentation of the
-        // `transparent_receiver` argument in the method documentation for privacy considerations.
-        //
-        // Finally, if there are only ephemeral addresses, select value for exactly one of those
-        // addresses.
-        let from_addrs: Vec<TransparentAddress> = match transparent_receiver {
-            Some(addr) => account_receivers
-                .get(&addr)
-                .and_then(|(_, balance)| {
-                    (balance.spendable_value() >= shielding_threshold).then_some(addr)
-                })
-                .into_iter()
-                .collect(),
-            None => {
-                let (ephemeral, non_ephemeral): (Vec<_>, Vec<_>) = account_receivers
-                    .into_iter()
-                    .filter(|(_, (_, balance))| balance.spendable_value() >= shielding_threshold)
-                    .partition(|(_, (origin, _))| {
-                        matches!(
-                            origin,
-                            TransparentKeyOrigin::Derived { scope } if *scope
-                                == TransparentKeyScope::EPHEMERAL
-                        )
-                    });
-
-                if non_ephemeral.is_empty() {
-                    ephemeral
-                        .into_iter()
-                        .take(1)
-                        .map(|(addr, _)| addr)
-                        .collect()
-                } else {
-                    non_ephemeral.into_iter().map(|(addr, _)| addr).collect()
-                }
-            }
-        };
-
-        if from_addrs.is_empty() {
-            return Ok(ffi::BoxedSlice::none());
-        };
-
-        let (change_strategy, input_selector) = zip317_helper(Some(memo_bytes));
-        let proposal = propose_shielding::<_, _, _, _, Infallible>(
-            &mut db_data,
-            &network,
-            &input_selector,
-            &change_strategy,
+    let res = catch_panic(|| unsafe {
+        propose_shielding_with_fee_rule(
+            db_data,
+            db_data_len,
+            account_uuid_bytes,
+            memo,
             shielding_threshold,
-            &from_addrs,
-            account_uuid,
+            transparent_receiver,
+            network_id,
             confirmations_policy,
-            TransparentOutputFilter::All,
+            StandardFeeRule::Zip317,
         )
-        .map_err(|e| anyhow!("Error while shielding transaction: {}", e))?;
+    });
+    unwrap_exc_or_null(res)
+}
 
-        let encoded = Proposal::from_standard_proposal(&proposal).encode_to_vec();
-
-        Ok(ffi::BoxedSlice::some(encoded))
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zcashlc_propose_shielding_with_fee(
+    db_data: *const u8,
+    db_data_len: usize,
+    account_uuid_bytes: *const u8,
+    memo: *const u8,
+    shielding_threshold: u64,
+    transparent_receiver: *const c_char,
+    network_id: u32,
+    confirmations_policy: ffi::ConfirmationsPolicy,
+    zip317_marginal_fee: i64,
+) -> *mut ffi::BoxedSlice {
+    let res = catch_panic(|| {
+        let fee_rule = zip317_fee_rule_from_marginal_fee(zip317_marginal_fee)?;
+        unsafe {
+            propose_shielding_with_fee_rule(
+                db_data,
+                db_data_len,
+                account_uuid_bytes,
+                memo,
+                shielding_threshold,
+                transparent_receiver,
+                network_id,
+                confirmations_policy,
+                fee_rule,
+            )
+        }
     });
     unwrap_exc_or_null(res)
 }
@@ -2577,6 +2794,120 @@ pub unsafe extern "C" fn zcashlc_propose_shielding(
 ///   function call.
 /// - The total size `output_params_len` must be no larger than `isize::MAX`. See the safety
 ///   documentation of pointer::offset.
+unsafe fn create_proposed_transactions_with_expiry_delta(
+    db_data: *const u8,
+    db_data_len: usize,
+    proposal_ptr: *const u8,
+    proposal_len: usize,
+    usk_ptr: *const u8,
+    usk_len: usize,
+    spend_params: *const u8,
+    spend_params_len: usize,
+    output_params: *const u8,
+    output_params_len: usize,
+    network_id: u32,
+    expiry_height_delta: Option<u32>,
+    zip317_marginal_fee: Option<i64>,
+) -> anyhow::Result<*mut ffi::TxIds> {
+    let network = parse_network(network_id)?;
+    let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
+
+    let proposal = Proposal::decode(unsafe { slice::from_raw_parts(proposal_ptr, proposal_len) })
+        .map_err(|e| anyhow!("Invalid proposal: {}", e))?
+        .try_into_standard_proposal(&db_data)?;
+    let usk = unsafe { decode_usk(usk_ptr, usk_len) }?;
+    let spend_params = Path::new(OsStr::from_bytes(unsafe {
+        slice::from_raw_parts(spend_params, spend_params_len)
+    }));
+    let output_params = Path::new(OsStr::from_bytes(unsafe {
+        slice::from_raw_parts(output_params, output_params_len)
+    }));
+
+    let prover = LocalTxProver::new(spend_params, output_params);
+    let spending_keys = SpendingKeys::from_unified_spending_key(usk);
+
+    let expiry_height_delta = expiry_height_delta
+        .map(|expiry_height_delta| {
+            NonZeroU32::new(expiry_height_delta)
+                .ok_or_else(|| anyhow!("expiry height delta must be greater than 0"))
+        })
+        .transpose()?;
+
+    let txids = if let Some(zip317_marginal_fee) = zip317_marginal_fee {
+        let fee_rule = zip317_fee_rule_from_marginal_fee(zip317_marginal_fee)?;
+        let proposal = proposal_with_fee_rule(&proposal, fee_rule)?;
+        if let Some(expiry_height_delta) = expiry_height_delta {
+            create_backend_proposed_transactions_with_expiry_delta::<
+                _,
+                _,
+                Infallible,
+                _,
+                Infallible,
+                _,
+            >(
+                &mut db_data,
+                &network,
+                &prover,
+                &prover,
+                &spending_keys,
+                OvkPolicy::Sender,
+                &proposal,
+                expiry_height_delta,
+                None,
+            )
+            .map_err(|e| anyhow!("Error while sending funds: {}", e))?
+        } else {
+            create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
+                &mut db_data,
+                &network,
+                &prover,
+                &prover,
+                &spending_keys,
+                OvkPolicy::Sender,
+                &proposal,
+                None,
+            )
+            .map_err(|e| anyhow!("Error while sending funds: {}", e))?
+        }
+    } else if let Some(expiry_height_delta) = expiry_height_delta {
+        create_backend_proposed_transactions_with_expiry_delta::<
+            _,
+            _,
+            Infallible,
+            _,
+            Infallible,
+            _,
+        >(
+            &mut db_data,
+            &network,
+            &prover,
+            &prover,
+            &spending_keys,
+            OvkPolicy::Sender,
+            &proposal,
+            expiry_height_delta,
+            None,
+        )
+        .map_err(|e| anyhow!("Error while sending funds: {}", e))?
+    } else {
+        create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
+            &mut db_data,
+            &network,
+            &prover,
+            &prover,
+            &spending_keys,
+            OvkPolicy::Sender,
+            &proposal,
+            None,
+        )
+        .map_err(|e| anyhow!("Error while sending funds: {}", e))?
+    };
+
+    Ok(ffi::TxIds::ptr_from_vec(
+        txids.into_iter().map(|txid| *txid.as_ref()).collect(),
+    ))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zcashlc_create_proposed_transactions(
     db_data: *const u8,
@@ -2591,43 +2922,96 @@ pub unsafe extern "C" fn zcashlc_create_proposed_transactions(
     output_params_len: usize,
     network_id: u32,
 ) -> *mut ffi::TxIds {
-    let res = catch_panic(|| {
-        let network = parse_network(network_id)?;
-        let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
-
-        let proposal =
-            Proposal::decode(unsafe { slice::from_raw_parts(proposal_ptr, proposal_len) })
-                .map_err(|e| anyhow!("Invalid proposal: {}", e))?
-                .try_into_standard_proposal(&db_data)?;
-        let usk = unsafe { decode_usk(usk_ptr, usk_len) }?;
-        let spend_params = Path::new(OsStr::from_bytes(unsafe {
-            slice::from_raw_parts(spend_params, spend_params_len)
-        }));
-        let output_params = Path::new(OsStr::from_bytes(unsafe {
-            slice::from_raw_parts(output_params, output_params_len)
-        }));
-
-        let prover = LocalTxProver::new(spend_params, output_params);
-
-        let txids = create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
-            &mut db_data,
-            &network,
-            &prover,
-            &prover,
-            &SpendingKeys::from_unified_spending_key(usk),
-            OvkPolicy::Sender,
-            &proposal,
+    let res = catch_panic(|| unsafe {
+        create_proposed_transactions_with_expiry_delta(
+            db_data,
+            db_data_len,
+            proposal_ptr,
+            proposal_len,
+            usk_ptr,
+            usk_len,
+            spend_params,
+            spend_params_len,
+            output_params,
+            output_params_len,
+            network_id,
+            None,
             None,
         )
-        .map_err(|e| anyhow!("Error while sending funds: {}", e))?;
-
-        Ok(ffi::TxIds::ptr_from_vec(
-            txids.into_iter().map(|txid| *txid.as_ref()).collect(),
-        ))
     });
     unwrap_exc_or_null(res)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zcashlc_create_proposed_transactions_with_expiry(
+    db_data: *const u8,
+    db_data_len: usize,
+    proposal_ptr: *const u8,
+    proposal_len: usize,
+    usk_ptr: *const u8,
+    usk_len: usize,
+    spend_params: *const u8,
+    spend_params_len: usize,
+    output_params: *const u8,
+    output_params_len: usize,
+    network_id: u32,
+    expiry_height_delta: u32,
+) -> *mut ffi::TxIds {
+    let res = catch_panic(|| unsafe {
+        create_proposed_transactions_with_expiry_delta(
+            db_data,
+            db_data_len,
+            proposal_ptr,
+            proposal_len,
+            usk_ptr,
+            usk_len,
+            spend_params,
+            spend_params_len,
+            output_params,
+            output_params_len,
+            network_id,
+            Some(expiry_height_delta),
+            None,
+        )
+    });
+    unwrap_exc_or_null(res)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zcashlc_create_proposed_transactions_with_expiry_and_fee(
+    db_data: *const u8,
+    db_data_len: usize,
+    proposal_ptr: *const u8,
+    proposal_len: usize,
+    usk_ptr: *const u8,
+    usk_len: usize,
+    spend_params: *const u8,
+    spend_params_len: usize,
+    output_params: *const u8,
+    output_params_len: usize,
+    network_id: u32,
+    expiry_height_delta: u32,
+    zip317_marginal_fee: i64,
+) -> *mut ffi::TxIds {
+    let res = catch_panic(|| unsafe {
+        create_proposed_transactions_with_expiry_delta(
+            db_data,
+            db_data_len,
+            proposal_ptr,
+            proposal_len,
+            usk_ptr,
+            usk_len,
+            spend_params,
+            spend_params_len,
+            output_params,
+            output_params_len,
+            network_id,
+            Some(expiry_height_delta),
+            Some(zip317_marginal_fee),
+        )
+    });
+    unwrap_exc_or_null(res)
+}
 /// Creates a partially-constructed (unsigned without proofs) transaction from the given proposal.
 ///
 /// Returns the partially constructed transaction in the `postcard` format generated by the `pczt`
