@@ -377,7 +377,11 @@ public actor OrchardMigration {
     /// and after every broadcast, and collapses consecutive duplicates.
     ///
     /// `nonisolated` so sync-gating UI/logic can subscribe without awaiting the actor; it is backed by
-    /// the internally synchronized ``MigrationSyncGate``.
+    /// the internally synchronized ``MigrationSyncGate``: concurrent recomputes (the ticker and every
+    /// post-broadcast re-evaluation) publish through one lock-guarded, generation-ordered funnel, so a
+    /// recompute that started earlier but finishes later after a fresher one already published is
+    /// dropped rather than emitted — subscribers only ever see values in latest-wins order, never a
+    /// stale one overwriting a fresher one.
     public nonisolated var syncBlockedStream: AnyPublisher<Bool, Never> {
         syncGate.blockedStream
     }

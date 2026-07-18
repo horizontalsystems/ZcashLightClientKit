@@ -17,9 +17,10 @@ import Foundation
 ///
 /// The gate owns only the privacy-buffer half; the overdue half is supplied by the caller (and, for
 /// the reactive `blockedStream`, by an injected `overdueProvider`). State lives in an atomically
-/// written JSON file, so a `final class` with no mutable in-memory state (beyond the write-once
-/// ticker task) is sufficient — no lock is needed and the reactive stream can be read without hopping
-/// an actor. A corrupt or missing file reads as "no buffer".
+/// written JSON file; the only in-memory mutable state is the write-once ticker task and the
+/// `sendLock`-guarded send-generation counters (see `publish(_:generation:)`), so a `final class` is
+/// `@unchecked Sendable` without needing an actor hop to read the reactive stream. A corrupt or
+/// missing file reads as "no buffer".
 final class MigrationSyncGate: @unchecked Sendable {
     /// The persisted envelope: a schema version plus the epoch-seconds instant at which the privacy
     /// buffer elapses.
@@ -38,6 +39,17 @@ final class MigrationSyncGate: @unchecked Sendable {
     private let logger: Logger
     private let blockedSubject: CurrentValueSubject<Bool, Never>
     private var tickerTask: Task<Void, Never>?
+
+    /// Serializes every `blockedSubject.send` through `publish(_:generation:)` and orders them by
+    /// generation. `NSLock` rather than `OSAllocatedUnfairLock` (the usual preference for new locking
+    /// code): this package's deployment target (`Package.swift`: `.iOS(.v13)` / `.macOS(.v12)`) is
+    /// below `OSAllocatedUnfairLock`'s iOS 16 / macOS 13 floor, so this matches the plain-`NSLock`
+    /// convention already used elsewhere in this codebase (see `ZcashRustBackend.rustInitLock`).
+    private let sendLock = NSLock()
+    /// The generation handed out to the most recently *started* `recompute()`, and the newest
+    /// generation `publish(_:generation:)` has actually sent. Both guarded by `sendLock`.
+    private var nextGeneration: UInt64 = 0
+    private var lastPublishedGeneration: UInt64 = 0
 
     /// Creates a gate rooted at `directory`, scoped to `accountUUID` by file name.
     ///
@@ -129,6 +141,11 @@ final class MigrationSyncGate: @unchecked Sendable {
 
     /// A stream of the blocked flag: emits the current value on subscribe, re-evaluates every
     /// `tickInterval` and after every ``markBroadcast()``, and collapses consecutive duplicates.
+    /// Internally synchronized: the ticker loop and every `markBroadcast()`-triggered recompute can
+    /// be in flight concurrently (both suspend awaiting the injected `overdueProvider`), but every
+    /// send is serialized and generation-ordered -- latest-wins, so a recompute that started earlier
+    /// but finishes later after a fresher one already published is dropped rather than emitted as a
+    /// stale overwrite. See `publish(_:generation:)`.
     var blockedStream: AnyPublisher<Bool, Never> {
         blockedSubject.removeDuplicates().eraseToAnyPublisher()
     }
@@ -154,8 +171,38 @@ final class MigrationSyncGate: @unchecked Sendable {
     }
 
     private func recompute() async {
+        let generation = drawNextGeneration()
+
         let hasOverdue = await overdueProvider()
         let blocked = Self.isBlocked(now: now(), hasOverdue: hasOverdue, resumeAt: currentResumeAt())
+        publish(blocked, generation: generation)
+    }
+
+    /// Snapshots this recompute's generation, under `sendLock`, at the moment it *starts* -- before
+    /// the `overdueProvider` suspension point -- so `publish(_:generation:)` can later tell whether a
+    /// later-started recompute has already published.
+    private func drawNextGeneration() -> UInt64 {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+
+        nextGeneration += 1
+        return nextGeneration
+    }
+
+    /// The single funnel every `blockedSubject.send` goes through. Atomically (under `sendLock`)
+    /// checks freshness and sends: `generation` was snapshotted when the calling `recompute()`
+    /// started, so if a *later*-started recompute has already published (`lastPublishedGeneration` is
+    /// newer), this send is stale and is silently dropped instead of overwriting the fresher value.
+    /// Serializing the actual `.send()` call here also satisfies Combine's requirement that sends on
+    /// a subject not race.
+    private func publish(_ blocked: Bool, generation: UInt64) {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+
+        guard generation > lastPublishedGeneration else {
+            return
+        }
+        lastPublishedGeneration = generation
         blockedSubject.send(blocked)
     }
 

@@ -78,6 +78,65 @@ final class MigrationLogicTests: ZcashTestCase {
         XCTAssertFalse(gate.currentlyBlocked(hasOverdue: false))
     }
 
+    // MARK: - Concurrent send serialization
+
+    /// Reproduces finding 7's race directly: the ticker's very first recompute (started at
+    /// construction) is held suspended in `overdueProvider` -- standing in for "a tick suspended when
+    /// a broadcast lands" -- while a second, later-started `markBroadcast()`-triggered recompute
+    /// resolves immediately and publishes a fresher value. Releasing the stale first recompute (with
+    /// an answer engineered to compute a *different* `blocked` value, so `removeDuplicates()` can't
+    /// accidentally be the thing hiding the bug) must not publish a third, stale emission: latest-wins,
+    /// and a recompute that started earlier but finishes later is dropped.
+    func testStaleRecomputeIsDroppedInFavorOfAFresherPublishedValue() async throws {
+        let clock = TestClock(referenceDate)
+        let provider = GatedOverdueProvider()
+        let gate = MigrationSyncGate(
+            directory: testGeneralStorageDirectory,
+            accountUUID: accountA,
+            bufferDuration: buffer,
+            // Long enough that only the ticker's own startup recompute fires during this test.
+            tickInterval: 3600,
+            now: { clock.now },
+            overdueProvider: { await provider.next() },
+            logger: logger
+        )
+
+        // The ticker's startup recompute is generation 1: hold it suspended in `overdueProvider`,
+        // unresolved, until we explicitly release it below.
+        await provider.waitUntilWaiting()
+
+        var received: [Bool] = []
+        let freshValuePublished = expectation(description: "fresher value published")
+        let noStaleValuePublished = expectation(description: "a stale third value must not publish")
+        noStaleValuePublished.isInverted = true
+        let cancellable = gate.blockedStream.sink { value in
+            received.append(value)
+            if received.count == 2 { freshValuePublished.fulfill() }
+            if received.count >= 3 { noStaleValuePublished.fulfill() }
+        }
+        defer { cancellable.cancel() }
+
+        // Generation 2: queued ahead of time, so `next()` returns immediately (no suspension) and
+        // this recompute -- started AFTER generation 1 -- finishes and publishes FIRST.
+        await provider.queue(true)
+        gate.markBroadcast()
+
+        await fulfillment(of: [freshValuePublished], timeout: 5)
+        XCTAssertEqual(received, [false, true])
+
+        // Advance the clock past the buffer `markBroadcast()` just started, so generation 1's
+        // eventual answer (`hasOverdue: false`) computes to `false` -- different from generation 2's
+        // published `true` -- rather than being incidentally deduplicated to the same value.
+        clock.now = referenceDate.addingTimeInterval(buffer + 1)
+
+        // Release the stale generation-1 call. Pre-fix this publishes a third, stale `false`;
+        // post-fix it is dropped (generation 1 < the already-published generation 2).
+        await provider.resolveOldestWaiting(false)
+
+        await fulfillment(of: [noStaleValuePublished], timeout: 0.5)
+        XCTAssertEqual(received, [false, true])
+    }
+
     // MARK: - Endpoint resolution
 
     func testResolveEndpointFallsBackToDefaultWhenUnset() {
@@ -345,6 +404,54 @@ private final class TestClock: @unchecked Sendable {
 
     init(_ now: Date) {
         self.now = now
+    }
+}
+
+/// A controllable test double for `MigrationSyncGate`'s `overdueProvider` seam: each call to
+/// `next()` either returns an already-queued answer immediately, or suspends until `resolveOldestWaiting`
+/// releases the oldest still-waiting call. Lets a test pin the exact interleaving of two concurrent
+/// recomputes deterministically -- no `Task.sleep`, no polling -- by controlling which of two
+/// `overdueProvider` calls resolves first.
+private actor GatedOverdueProvider {
+    private var queuedAnswers: [Bool] = []
+    private var waiters: [CheckedContinuation<Bool, Never>] = []
+    private var suspensionSignals: [CheckedContinuation<Void, Never>] = []
+
+    func next() async -> Bool {
+        if !queuedAnswers.isEmpty {
+            return queuedAnswers.removeFirst()
+        }
+        return await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+            let signals = suspensionSignals
+            suspensionSignals = []
+            for signal in signals {
+                signal.resume()
+            }
+        }
+    }
+
+    /// Queues `answer` for the next call to `next()` that is not already suspended, so that call
+    /// returns immediately instead of waiting on `resolveOldestWaiting`.
+    func queue(_ answer: Bool) {
+        queuedAnswers.append(answer)
+    }
+
+    /// Resolves the oldest currently-suspended `next()` call with `answer`.
+    func resolveOldestWaiting(_ answer: Bool) {
+        guard !waiters.isEmpty else {
+            XCTFail("GatedOverdueProvider: no suspended `next()` call to resolve")
+            return
+        }
+        waiters.removeFirst().resume(returning: answer)
+    }
+
+    /// Suspends until at least one call to `next()` is itself suspended awaiting resolution.
+    func waitUntilWaiting() async {
+        if !waiters.isEmpty { return }
+        await withCheckedContinuation { continuation in
+            suspensionSignals.append(continuation)
+        }
     }
 }
 
