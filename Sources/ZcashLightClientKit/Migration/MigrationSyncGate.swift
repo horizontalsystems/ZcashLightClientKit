@@ -162,6 +162,19 @@ final class MigrationSyncGate: @unchecked Sendable {
         "migration_sync_gate_\(Data(accountUUID.id).hexEncodedString()).json"
     }
 
+    /// The persisted privacy-buffer expiry for `accountUUID`, read directly from its gate file under
+    /// `directory`, without constructing a gate instance. A corrupt or missing file reads as `nil`
+    /// ("no buffer"), exactly like an instance's init-time load.
+    ///
+    /// The wallet-scope path a host uses to answer "is any account still inside its privacy buffer?"
+    /// after a fresh launch, when the per-account gate for a dormant account has not been (and must
+    /// not need to be) constructed. Reuses the same envelope-read path (`readResumeAt`) as the
+    /// instance's own init so the on-disk format has a single reader.
+    static func persistedResumeAt(directory: URL, accountUUID: AccountUUID, logger: Logger) -> Date? {
+        let fileURL = directory.appendingPathComponent(fileName(accountUUID: accountUUID))
+        return readResumeAt(fileURL: fileURL, logger: logger)
+    }
+
     /// The gate's core predicate: sync is blocked when a transfer is overdue, or while the privacy
     /// buffer has not yet elapsed. Pure, so it is exhaustively table-testable.
     static func isBlocked(now: Date, hasOverdue: Bool, resumeAt: Date?) -> Bool {

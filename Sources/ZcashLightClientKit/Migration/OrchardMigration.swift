@@ -152,8 +152,23 @@ actor OrchardMigration {
     /// Callers waiting for the in-flight broadcast flow to finish, resumed in bulk when it does.
     private var broadcastFlowWaiters: [CheckedContinuation<Void, Never>] = []
 
-    /// Creates an `OrchardMigration` from `config`, building its own Rust backend, broadcaster, and
-    /// sync gate.
+    /// Creates an `OrchardMigration` from `config`, building its own Rust backend, a dedicated
+    /// ``MigrationBroadcaster``, and sync gate. Standalone construction: use
+    /// ``init(config:sharedBroadcaster:)`` instead when several accounts must share one broadcaster
+    /// (as ``OrchardMigrationHost`` does) so they do not each race an independent Tor bootstrap
+    /// against the shared `migration_tor` directory.
+    init(config: Config) {
+        let logger = config.loggingPolicy.makeLogger(category: "migrationLogs")
+        self.init(
+            config: config,
+            sharedBroadcaster: MigrationBroadcaster(torDirURL: config.torDirURL, logger: logger)
+        )
+    }
+
+    /// Creates an `OrchardMigration` from `config` and an externally owned `sharedBroadcaster`,
+    /// building everything ``init(config:)`` does (its own Rust backend and sync gate, and the
+    /// custom-network registration) except the broadcaster, which is supplied so several per-account
+    /// migrations can share a single one (see ``OrchardMigrationHost``).
     ///
     /// - Note: When `config.network` is a custom network (``ZcashNetwork/customActivationHeights``
     ///   non-`nil`), this registers it with the Rust core exactly as `Initializer.setup` does, before
@@ -161,7 +176,7 @@ actor OrchardMigration {
     ///   backend (see the type doc), so it cannot rely on an `Initializer` having already registered
     ///   it -- an app may construct this before any `Initializer` exists at all. Process-global (see
     ///   `MIGRATING.md`); a conflicting re-registration is a host configuration bug (`assertionFailure`).
-    init(config: Config) {
+    init(config: Config, sharedBroadcaster: any MigrationBroadcasting) {
         if let activationHeights = config.network.customActivationHeights {
             let cleanRegistration = ZcashRustBackend.setCustomNetwork(
                 base: config.network.customNetworkBase ?? config.network.networkType,
@@ -195,7 +210,7 @@ actor OrchardMigration {
         self.welding = welding
         self.accountUUID = accountUUID
         self.logger = logger
-        self.broadcaster = MigrationBroadcaster(torDirURL: config.torDirURL, logger: logger)
+        self.broadcaster = sharedBroadcaster
         self.syncGate = MigrationSyncGate(
             directory: config.generalStorageURL,
             accountUUID: accountUUID,
