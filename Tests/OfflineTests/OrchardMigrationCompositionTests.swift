@@ -1,0 +1,413 @@
+//
+//  OrchardMigrationCompositionTests.swift
+//  OfflineTests
+//
+//  Actor-composition tests for `OrchardMigration`, driven through its internal injecting
+//  initializer against `ZcashRustBackendWeldingMock` plus hand-written fakes for the
+//  `MigrationBroadcasting` seam and a real, temp-file-backed `MigrationSyncGate`/
+//  `MigrationScheduleCache` (as established by MigrationLogicTests.swift's I1 canary test). No
+//  network, no real FFI: this file exercises the composition wiring (call order, what gets
+//  recorded, when the sync gate is marked) over those seams, complementing MigrationFFITests.swift
+//  (real FFI) and MigrationLogicTests.swift (pure logic).
+//
+
+import XCTest
+@testable import TestUtils
+@testable import ZcashLightClientKit
+
+final class OrchardMigrationCompositionTests: ZcashTestCase {
+    private let accountA = AccountUUID(id: [UInt8](repeating: 0x33, count: 16))
+    private let referenceDate = Date(timeIntervalSince1970: 1_700_000_000)
+    private let buffer: TimeInterval = 600
+    private let defaultEndpoint = LightWalletEndpoint(address: "default.example", port: 9067)
+    private let usk = UnifiedSpendingKey(network: .testnet, bytes: [UInt8](repeating: 0xEE, count: 32))
+
+    private var welding: ZcashRustBackendWeldingMock!
+    private var clock: TestClock!
+    private var gate: MigrationSyncGate!
+
+    override func setUp() {
+        super.setUp()
+        welding = ZcashRustBackendWeldingMock()
+        clock = TestClock(referenceDate)
+        gate = makeGate(account: accountA, clock: clock)
+    }
+
+    override func tearDown() {
+        welding = nil
+        clock = nil
+        gate = nil
+        super.tearDown()
+    }
+
+    // MARK: - submitNoteSplit composition
+
+    /// Proves the full `sign -> extract -> broadcast -> record -> gate marked` order for the
+    /// success path, and that the mapped result is returned. The `record` closure additionally
+    /// asserts the gate is still unmarked at the moment it runs, pinning "record happens strictly
+    /// before the gate is marked" without needing the gate itself to participate in the order
+    /// recorder.
+    func testSubmitNoteSplitOrdersSignExtractBroadcastRecordThenMarksGateOnSuccess() async throws {
+        let recorder = CompositionOrderRecorder()
+        let proposal = NoteSplitProposal(outputNotes: [Zatoshi(100_000)], fee: Zatoshi(5_000))
+        let prepared = makePreparedTransfer(id: "split-0")
+        let rawTransaction = Data([0x02, 0x03])
+
+        welding.migrationSignNoteSplitProposalUskForClosure = { receivedProposal, receivedUsk, receivedAccount in
+            recorder.record("sign")
+            XCTAssertEqual(receivedProposal, proposal)
+            XCTAssertEqual(receivedUsk, self.usk)
+            XCTAssertEqual(receivedAccount, self.accountA)
+            return prepared
+        }
+        welding.migrationExtractBroadcastTxPcztForClosure = { pczt, _ in
+            recorder.record("extract")
+            XCTAssertEqual(pczt, prepared.pczt)
+            return rawTransaction
+        }
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { transferId, result, _ in
+            recorder.record("record")
+            XCTAssertEqual(transferId, prepared.id)
+            XCTAssertEqual(result, MigrationTransferResult.success(txId: prepared.txid.toHexStringTxId()))
+            // Ordering proof: record must run before the gate is marked.
+            XCTAssertNil(self.gate.currentResumeAt())
+        }
+
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
+        broadcaster.onBroadcast = { recorder.record("broadcast") }
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        let result = try await migration.submitNoteSplit(
+            proposal: proposal,
+            usk: usk,
+            options: MigrationNetworkPrivacyOptions(useTor: false)
+        )
+
+        XCTAssertEqual(result, MigrationTransferResult.success(txId: prepared.txid.toHexStringTxId()))
+        XCTAssertEqual(recorder.events, ["sign", "extract", "broadcast", "record"])
+        XCTAssertEqual(broadcaster.receivedCalls.count, 1)
+        XCTAssertEqual(broadcaster.receivedCalls.first?.endpoint, defaultEndpoint)
+        XCTAssertNotNil(gate.currentResumeAt(), "gate must be marked after a successful broadcast")
+    }
+
+    /// Transport failure is *returned*, not thrown: recorded as a retryable network error, and the
+    /// privacy-buffer gate is left untouched (only a `.success` marks it).
+    func testSubmitNoteSplitOnTransportFailureRecordsNetworkErrorAndLeavesGateUntouched() async throws {
+        let proposal = NoteSplitProposal(outputNotes: [Zatoshi(100_000)], fee: Zatoshi(5_000))
+        let prepared = makePreparedTransfer(id: "split-0")
+        welding.migrationSignNoteSplitProposalUskForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x02, 0x03])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.transportError))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        // A plain `try await` (no do/catch) already proves this does not throw; the assertions below
+        // pin down the recorded/gate side effects.
+        let result = try await migration.submitNoteSplit(
+            proposal: proposal,
+            usk: usk,
+            options: MigrationNetworkPrivacyOptions(useTor: false)
+        )
+
+        XCTAssertEqual(result, MigrationTransferResult.networkError(retryable: true))
+        XCTAssertEqual(
+            welding.migrationRecordTransferResultTransferIdResultForReceivedArguments?.result,
+            MigrationTransferResult.networkError(retryable: true)
+        )
+        XCTAssertNil(gate.currentResumeAt())
+    }
+
+    /// The sibling of MigrationLogicTests' `testExecuteNextPendingTransferFailsClosedOnTor...`
+    /// canary, driven through `submitNoteSplit` instead of `executeNextPendingTransfer`: both public
+    /// entry points share the same private `broadcastAndRecord` composition, so the fail-closed Tor
+    /// guarantee must hold from this call site too.
+    func testSubmitNoteSplitFailsClosedOnTorUnavailableWithoutRecordingOrGating() async throws {
+        let proposal = NoteSplitProposal(outputNotes: [Zatoshi(100_000)], fee: Zatoshi(5_000))
+        let prepared = makePreparedTransfer(id: "split-0")
+        welding.migrationSignNoteSplitProposalUskForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x02, 0x03])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let broadcaster = ScriptedBroadcaster(script: .throwing(ZcashError.migrationTorUnavailable))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        do {
+            _ = try await migration.submitNoteSplit(
+                proposal: proposal,
+                usk: usk,
+                options: MigrationNetworkPrivacyOptions(useTor: true)
+            )
+            XCTFail("Expected migrationTorUnavailable to be thrown")
+        } catch ZcashError.migrationTorUnavailable {
+            // expected
+        } catch {
+            XCTFail("Expected migrationTorUnavailable but got \(error)")
+        }
+
+        XCTAssertEqual(broadcaster.receivedCalls.count, 1)
+        XCTAssertFalse(welding.migrationRecordTransferResultTransferIdResultForCalled)
+        XCTAssertNil(gate.currentResumeAt())
+    }
+
+    // MARK: - executeNextPendingTransfer composition
+
+    func testExecuteNextPendingTransferReturnsNilWhenNothingDueWithNoBroadcastNoRecordNoGateChange() async throws {
+        welding.migrationNextDueTransferForReturnValue = nil
+        let broadcaster = ScriptedBroadcaster(script: .throwing(StubEngineError()))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+
+        XCTAssertNil(result)
+        XCTAssertEqual(broadcaster.receivedCalls.count, 0)
+        XCTAssertFalse(welding.migrationRecordTransferResultTransferIdResultForCalled)
+        XCTAssertNil(gate.currentResumeAt())
+    }
+
+    func testExecuteNextPendingTransferSuccessPathRecordsAndMarksGate() async throws {
+        let prepared = makePreparedTransfer(id: "transfer-1")
+        welding.migrationNextDueTransferForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+
+        XCTAssertEqual(result, MigrationTransferResult.success(txId: prepared.txid.toHexStringTxId()))
+        XCTAssertEqual(
+            welding.migrationRecordTransferResultTransferIdResultForReceivedArguments?.result,
+            MigrationTransferResult.success(txId: prepared.txid.toHexStringTxId())
+        )
+        XCTAssertNotNil(gate.currentResumeAt())
+    }
+
+    /// M5: seam-based coverage of the rejection branch's generic (non-expiry) message, at the
+    /// composition level -- not just the pure `map` table already covered by MigrationLogicTests.
+    func testExecuteNextPendingTransferInvalidNoteRejectionRecordsAndLeavesGateUntouched() async throws {
+        let prepared = makePreparedTransfer(id: "transfer-1")
+        welding.migrationNextDueTransferForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.rejected(errorCode: -25, message: "missing inputs")))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+
+        XCTAssertEqual(result, MigrationTransferResult.invalidNote)
+        XCTAssertEqual(
+            welding.migrationRecordTransferResultTransferIdResultForReceivedArguments?.result,
+            MigrationTransferResult.invalidNote
+        )
+        XCTAssertNil(gate.currentResumeAt())
+    }
+
+    /// M5: seam-based coverage of the rejection branch's expiry message, at the composition level.
+    func testExecuteNextPendingTransferExpiredRejectionRecordsAndLeavesGateUntouched() async throws {
+        let prepared = makePreparedTransfer(id: "transfer-1")
+        welding.migrationNextDueTransferForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.rejected(errorCode: -26, message: "tx-expiring-soon")))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+
+        XCTAssertEqual(result, MigrationTransferResult.expired)
+        XCTAssertEqual(
+            welding.migrationRecordTransferResultTransferIdResultForReceivedArguments?.result,
+            MigrationTransferResult.expired
+        )
+        XCTAssertNil(gate.currentResumeAt())
+    }
+
+    /// Broadcaster single-endpoint discipline: exactly one call, to the resolved (override, not
+    /// default) endpoint.
+    func testBroadcasterReceivesExactlyOneCallToTheResolvedEndpoint() async throws {
+        let prepared = makePreparedTransfer(id: "transfer-1")
+        welding.migrationNextDueTransferForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let overrideEndpoint = LightWalletEndpoint(address: "override.example", port: 443)
+        XCTAssertNotEqual(overrideEndpoint, defaultEndpoint)
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        _ = try await migration.executeNextPendingTransfer(
+            options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: overrideEndpoint)
+        )
+
+        XCTAssertEqual(broadcaster.receivedCalls.count, 1)
+        XCTAssertEqual(broadcaster.receivedCalls.first?.endpoint, overrideEndpoint)
+    }
+
+    // MARK: - Keystone flow
+
+    /// Documents the engine's prep-first contract at the actor level: immediately after
+    /// `storeSignedNoteSplitPCZT`, the engine keeps reporting the split as the next due transfer
+    /// (mirrored here by stubbing `migrationNextDueTransfer` to return the same prepared transfer
+    /// `storeSignedNoteSplitPczt` handed back), so `executeNextPendingTransfer` broadcasts it.
+    func testKeystoneFlowStoreSignedNoteSplitPCZTThenExecuteNextBroadcastsThePrepTransfer() async throws {
+        let prepTransfer = makePreparedTransfer(id: "prep:run-0")
+        welding.migrationStoreSignedNoteSplitPcztForReturnValue = prepTransfer
+        welding.migrationNextDueTransferForReturnValue = prepTransfer
+        welding.migrationExtractBroadcastTxPcztForClosure = { pczt, _ in
+            XCTAssertEqual(pczt, prepTransfer.pczt)
+            return Data([0x0A])
+        }
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        let stored = try await migration.storeSignedNoteSplitPCZT(Data([0x09]))
+        XCTAssertEqual(stored, prepTransfer)
+
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+
+        XCTAssertEqual(result, MigrationTransferResult.success(txId: prepTransfer.txid.toHexStringTxId()))
+        XCTAssertEqual(welding.migrationRecordTransferResultTransferIdResultForReceivedArguments?.transferId, prepTransfer.id)
+    }
+
+    // MARK: - rescheduleOverdueTransfer
+
+    func testRescheduleOverdueTransferReturnsNextPendingFromCachedScheduleAtProgressCompletedCount() async throws {
+        let schedule = MigrationLogicTests.makeSchedule(count: 3)
+        welding.migrationSignAndStoreScheduleUskForClosure = { _, _, _ in }
+        let migration = makeMigration(broadcaster: ScriptedBroadcaster(script: .throwing(StubEngineError())))
+
+        try await migration.signAndStoreMigrationSchedule(schedule, usk: usk)
+        welding.migrationProgressForReturnValue = MigrationProgress(
+            completedTransfers: 1,
+            totalTransfers: schedule.transfers.count,
+            remainingOrchard: Zatoshi(0),
+            nextTransferReadyAtHeight: nil
+        )
+
+        let next = await migration.rescheduleOverdueTransfer()
+
+        XCTAssertEqual(next, schedule.transfers[1])
+    }
+
+    func testRescheduleOverdueTransferReturnsNilWhenNoScheduleCached() async throws {
+        let migration = makeMigration(broadcaster: ScriptedBroadcaster(script: .throwing(StubEngineError())))
+
+        let next = await migration.rescheduleOverdueTransfer()
+
+        XCTAssertNil(next)
+    }
+
+    // MARK: - isSyncBlocked degrade path
+
+    /// When the engine's overdue query throws, `isSyncBlocked` must degrade to the persisted
+    /// gate-file (privacy-buffer) state rather than crash or propagate -- checked both with no gate
+    /// file (unblocked) and with an active buffer (blocked), so the fallback is proven to actually
+    /// read the file, not just swallow the error into a hardcoded answer.
+    func testIsSyncBlockedDegradesToGateFileStateWhenWeldingHasOverdueThrows() async throws {
+        welding.migrationHasOverdueTransfersForThrowableError = StubEngineError()
+        let migration = makeMigration(broadcaster: ScriptedBroadcaster(script: .throwing(StubEngineError())))
+
+        let blockedWithNoGateFile = await migration.isSyncBlocked()
+        XCTAssertFalse(blockedWithNoGateFile)
+
+        gate.markBroadcast()
+
+        let blockedWithGateFile = await migration.isSyncBlocked()
+        XCTAssertTrue(blockedWithGateFile)
+    }
+
+    // MARK: - Helpers
+
+    private func makeMigration(broadcaster: any MigrationBroadcasting, endpoint: LightWalletEndpoint? = nil) -> OrchardMigration {
+        OrchardMigration(
+            welding: welding,
+            accountUUID: accountA,
+            defaultSubmissionEndpoint: endpoint ?? defaultEndpoint,
+            broadcaster: broadcaster,
+            syncGate: gate,
+            scheduleCache: makeCache(account: accountA),
+            logger: logger
+        )
+    }
+
+    private func makeGate(account: AccountUUID, clock: TestClock) -> MigrationSyncGate {
+        MigrationSyncGate(
+            directory: testGeneralStorageDirectory,
+            accountUUID: account,
+            bufferDuration: buffer,
+            // A long tick keeps the background re-evaluation out of these deterministic assertions.
+            tickInterval: 3600,
+            now: { clock.now },
+            overdueProvider: { false },
+            logger: logger
+        )
+    }
+
+    private func makeCache(account: AccountUUID) -> MigrationScheduleCache {
+        MigrationScheduleCache(directory: testGeneralStorageDirectory, accountUUID: account, logger: logger)
+    }
+
+    private func makePreparedTransfer(id: String) -> PreparedMigrationTransfer {
+        PreparedMigrationTransfer(id: id, txid: Data(repeating: 0xAB, count: 32), pczt: Data([0x01, 0x02]))
+    }
+}
+
+/// A mutable clock for injecting deterministic time into `MigrationSyncGate` under test. Mirrors
+/// MigrationLogicTests.swift's private `TestClock` (file-scoped there, so duplicated here rather
+/// than shared).
+private final class TestClock: @unchecked Sendable {
+    var now: Date
+
+    init(_ now: Date) {
+        self.now = now
+    }
+}
+
+/// Records the order in which the broadcast composition's collaborators are invoked, so a test can
+/// assert the exact sign -> extract -> broadcast -> record sequence
+/// `OrchardMigration.broadcastAndRecord` promises. `OrchardMigration` is an actor and every awaited
+/// call in the composition is sequential, so a plain array is sufficient.
+private final class CompositionOrderRecorder {
+    private(set) var events: [String] = []
+
+    func record(_ event: String) {
+        events.append(event)
+    }
+}
+
+/// A ``MigrationBroadcasting`` fake whose outcome (or thrown error) is scripted by the test, and
+/// which records every call's `(endpoint, useTor)` so tests can assert broadcaster single-endpoint
+/// discipline. Generalizes MigrationLogicTests.swift's `FailClosedBroadcaster` (which only ever
+/// throws) to also cover the outcome-returning branches this file needs.
+private final class ScriptedBroadcaster: MigrationBroadcasting {
+    enum Script {
+        case outcome(MigrationBroadcastOutcome)
+        case throwing(Error)
+    }
+
+    private(set) var receivedCalls: [(endpoint: LightWalletEndpoint, useTor: Bool)] = []
+    var onBroadcast: (() -> Void)?
+    private let script: Script
+
+    init(script: Script) {
+        self.script = script
+    }
+
+    func broadcast(
+        rawTransaction: Data,
+        to endpoint: LightWalletEndpoint,
+        useTor: Bool
+    ) async throws -> MigrationBroadcastOutcome {
+        receivedCalls.append((endpoint: endpoint, useTor: useTor))
+        onBroadcast?()
+        switch script {
+        case .outcome(let outcome):
+            return outcome
+        case .throwing(let error):
+            throw error
+        }
+    }
+}
+
+/// A generic, non-`ZcashError` failure for stubbing welding calls that must fail for reasons
+/// unrelated to what a given test is actually asserting (e.g. an engine call the test never expects
+/// to succeed but also never inspects the error from).
+private struct StubEngineError: Error {}
