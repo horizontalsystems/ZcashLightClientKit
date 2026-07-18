@@ -89,8 +89,9 @@ final class MigrationSyncGate: @unchecked Sendable {
             }
         }
 
-        // Seed with a best-effort synchronous value (buffer only; the first tick refines it with the
-        // real overdue signal) so subscribers get an immediate value.
+        // Seed with a best-effort synchronous value (buffer only -- see `blockedStream`'s documented
+        // caveat: the first tick refines it with the real overdue signal) so subscribers get an
+        // immediate value.
         let initialResumeAt = Self.readResumeAt(fileURL: url, logger: logger)
         let initialBlocked = Self.isBlocked(now: now(), hasOverdue: false, resumeAt: initialResumeAt)
         self.blockedSubject = CurrentValueSubject(initialBlocked)
@@ -146,6 +147,12 @@ final class MigrationSyncGate: @unchecked Sendable {
     /// send is serialized and generation-ordered -- latest-wins, so a recompute that started earlier
     /// but finishes later after a fresher one already published is dropped rather than emitted as a
     /// stale overwrite. See `publish(_:generation:)`.
+    ///
+    /// - Important: The synchronous subscribe-time seed reflects only the persisted privacy buffer
+    ///   (see the `hasOverdue: false` seed in `init`) -- overdue-transfer detection arrives with the
+    ///   first asynchronous recompute. On relaunch with an overdue transfer and no active buffer, the
+    ///   first emission can therefore briefly read `false` while a fresh `isBlocked`/`currentlyBlocked`
+    ///   call (which always consults the overdue answer) already reads `true`.
     var blockedStream: AnyPublisher<Bool, Never> {
         blockedSubject.removeDuplicates().eraseToAnyPublisher()
     }

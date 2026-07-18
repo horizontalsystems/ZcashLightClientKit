@@ -368,6 +368,9 @@ public actor OrchardMigration {
     ///
     /// - Note: The gate is per-account (by file name). An app running several migrating accounts must
     ///   consult each account's `OrchardMigration`; this instance answers only for its bound account.
+    /// - Note: Always consults the overdue query fresh (`await`s the engine), unlike
+    ///   ``syncBlockedStream``'s synchronous subscribe-time seed -- see that property's documented
+    ///   caveat about the two briefly disagreeing right after relaunch.
     public func isSyncBlocked() async -> Bool {
         let hasOverdue = (try? await welding.migrationHasOverdueTransfers(for: accountUUID)) ?? false
         return syncGate.currentlyBlocked(hasOverdue: hasOverdue)
@@ -382,6 +385,14 @@ public actor OrchardMigration {
     /// recompute that started earlier but finishes later after a fresher one already published is
     /// dropped rather than emitted — subscribers only ever see values in latest-wins order, never a
     /// stale one overwriting a fresher one.
+    ///
+    /// - Important: The value delivered synchronously on subscribe reflects only the persisted
+    ///   privacy buffer, not overdue transfers -- overdue detection needs the engine query, which is
+    ///   asynchronous. On relaunch with an overdue transfer and no active buffer, that first emission
+    ///   can therefore briefly read `false` while ``isSyncBlocked()`` already reads `true`; the stream
+    ///   corrects itself with its first asynchronous re-evaluation (the next tick, or sooner if a
+    ///   broadcast happens first). A subscriber that must be correct from its very first value should
+    ///   pair this stream with an initial ``isSyncBlocked()`` call rather than trusting the seed alone.
     public nonisolated var syncBlockedStream: AnyPublisher<Bool, Never> {
         syncGate.blockedStream
     }
