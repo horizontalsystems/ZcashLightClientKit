@@ -623,6 +623,14 @@ enum ZcashErrorDefinition {
     /// - `error` is the underlying failure from ZcashRustBackend.migrationRecordTransferResult.
     // sourcery: code="ZRUST0124"
     case migrationRecordFailedAfterBroadcast(_ error: Error)
+    /// Synchronizer.start() was refused because the migration privacy gate is active.
+    /// A migration broadcast happened less than the privacy buffer ago, or overdue migration transfers exist. Wait until `isMigrationSyncBlocked()` returns false, or observe `migrationSyncBlockedStream`.
+    // sourcery: code="ZRUST0125"
+    case migrationSyncBlocked
+    /// A broadcast-performing migration method was called while the synchronizer is actively syncing.
+    /// Stop sync first: sync and migration broadcasts must never share a session.
+    // sourcery: code="ZRUST0126"
+    case migrationBroadcastDuringSync
 
     // MARK: - Account DAO
 

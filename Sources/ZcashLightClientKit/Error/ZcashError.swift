@@ -597,6 +597,14 @@ public enum ZcashError: Equatable, Error {
     /// - `error` is the underlying failure from ZcashRustBackend.migrationRecordTransferResult.
     /// ZRUST0124
     case migrationRecordFailedAfterBroadcast(_ error: Error)
+    /// Synchronizer.start() was refused because the migration privacy gate is active.
+    /// A migration broadcast happened less than the privacy buffer ago, or overdue migration transfers exist. Wait until `isMigrationSyncBlocked()` returns false, or observe `migrationSyncBlockedStream`.
+    /// ZRUST0125
+    case migrationSyncBlocked
+    /// A broadcast-performing migration method was called while the synchronizer is actively syncing.
+    /// Stop sync first: sync and migration broadcasts must never share a session.
+    /// ZRUST0126
+    case migrationBroadcastDuringSync
     /// SQLite query failed when fetching all accounts from the database.
     /// - `sqliteError` is error produced by SQLite library.
     /// ZADAO0001
@@ -1040,6 +1048,8 @@ public enum ZcashError: Equatable, Error {
         case .migrationTorUnavailable: return "Tor was requested for a migration broadcast but could not be established."
         case .migrationInvalidTxId: return "The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult."
         case .migrationRecordFailedAfterBroadcast: return "The migration engine failed to record a successfully submitted broadcast. The broadcast DID land and the privacy sync gate is already marked; the engine reconciles the transfer on a later execution attempt (a duplicate re-submission records as success) or when the mined transaction is scanned."
+        case .migrationSyncBlocked: return "Synchronizer.start() was refused because the migration privacy gate is active."
+        case .migrationBroadcastDuringSync: return "A broadcast-performing migration method was called while the synchronizer is actively syncing."
         case .accountDAOGetAll: return "SQLite query failed when fetching all accounts from the database."
         case .accountDAOGetAllCantDecode: return "Fetched accounts from SQLite but can't decode them."
         case .accountDAOFindBy: return "SQLite query failed when seaching for accounts in the database."
@@ -1290,6 +1300,8 @@ public enum ZcashError: Equatable, Error {
         case .migrationTorUnavailable: return .migrationTorUnavailable
         case .migrationInvalidTxId: return .migrationInvalidTxId
         case .migrationRecordFailedAfterBroadcast: return .migrationRecordFailedAfterBroadcast
+        case .migrationSyncBlocked: return .migrationSyncBlocked
+        case .migrationBroadcastDuringSync: return .migrationBroadcastDuringSync
         case .accountDAOGetAll: return .accountDAOGetAll
         case .accountDAOGetAllCantDecode: return .accountDAOGetAllCantDecode
         case .accountDAOFindBy: return .accountDAOFindBy

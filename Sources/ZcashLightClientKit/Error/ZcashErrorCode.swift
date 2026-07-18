@@ -315,6 +315,10 @@ public enum ZcashErrorCode: String {
     case migrationInvalidTxId = "ZRUST0122"
     /// The migration engine failed to record a successfully submitted broadcast. The broadcast DID land and the privacy sync gate is already marked; the engine reconciles the transfer on a later execution attempt (a duplicate re-submission records as success) or when the mined transaction is scanned.
     case migrationRecordFailedAfterBroadcast = "ZRUST0124"
+    /// Synchronizer.start() was refused because the migration privacy gate is active.
+    case migrationSyncBlocked = "ZRUST0125"
+    /// A broadcast-performing migration method was called while the synchronizer is actively syncing.
+    case migrationBroadcastDuringSync = "ZRUST0126"
     /// SQLite query failed when fetching all accounts from the database.
     case accountDAOGetAll = "ZADAO0001"
     /// Fetched accounts from SQLite but can't decode them.
