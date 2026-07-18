@@ -1386,6 +1386,614 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
             )
         }
     }
+
+    // MARK: - Ironwood migration
+
+    @DBActor
+    func migrationState(for account: AccountUUID) async throws -> MigrationState {
+        let statePtr = zcashlc_migration_state(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        guard let statePtr else {
+            throw ZcashError.rustMigrationState(lastErrorMessage(fallback: "`migrationState` failed with unknown error"))
+        }
+
+        defer { zcashlc_free_migration_state(statePtr) }
+
+        guard let state = statePtr.pointee.unsafeToMigrationState() else {
+            throw ZcashError.rustMigrationState(lastErrorMessage(fallback: "`migrationState` returned a malformed state"))
+        }
+
+        return state
+    }
+
+    @DBActor
+    func migrationProgress(for account: AccountUUID) async throws -> MigrationProgress? {
+        let progressPtr = zcashlc_migration_progress(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        guard let progressPtr else {
+            throw ZcashError.rustMigrationProgress(lastErrorMessage(fallback: "`migrationProgress` failed with unknown error"))
+        }
+
+        defer { zcashlc_free_migration_progress(progressPtr) }
+
+        return progressPtr.pointee.unsafeToMigrationProgress()
+    }
+
+    @DBActor
+    func migrationIsNoteSplitNeeded(for account: AccountUUID) async throws -> Bool {
+        let needed = zcashlc_migration_is_note_split_needed(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        // `false` overloads "legitimately not needed" and "error" (see `zcashlc_last_error_message`);
+        // only a recorded last-error distinguishes the two.
+        if !needed, zcashlc_last_error_length() > 0 {
+            throw ZcashError.rustMigrationIsNoteSplitNeeded(
+                lastErrorMessage(fallback: "`migrationIsNoteSplitNeeded` failed with unknown error")
+            )
+        }
+
+        return needed
+    }
+
+    @DBActor
+    func migrationHasOverdueTransfers(for account: AccountUUID) async throws -> Bool {
+        let hasOverdue = zcashlc_migration_has_overdue_transfers(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        // `false` overloads "legitimately none overdue" and "error"; check last-error to disambiguate.
+        if !hasOverdue, zcashlc_last_error_length() > 0 {
+            throw ZcashError.rustMigrationHasOverdueTransfers(
+                lastErrorMessage(fallback: "`migrationHasOverdueTransfers` failed with unknown error")
+            )
+        }
+
+        return hasOverdue
+    }
+
+    @DBActor
+    func migrationHasInvalidTransfers(for account: AccountUUID) async throws -> Bool {
+        let hasInvalid = zcashlc_migration_has_invalid_transfers(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        // `false` overloads "legitimately none invalid" and "error"; check last-error to disambiguate.
+        if !hasInvalid, zcashlc_last_error_length() > 0 {
+            throw ZcashError.rustMigrationHasInvalidTransfers(
+                lastErrorMessage(fallback: "`migrationHasInvalidTransfers` failed with unknown error")
+            )
+        }
+
+        return hasInvalid
+    }
+
+    @DBActor
+    func migrationPrepareNoteSplit(for account: AccountUUID) async throws -> NoteSplitProposal {
+        let proposalPtr = zcashlc_migration_prepare_note_split(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        guard let proposalPtr else {
+            throw ZcashError.rustMigrationPrepareNoteSplit(
+                lastErrorMessage(fallback: "`migrationPrepareNoteSplit` failed with unknown error")
+            )
+        }
+
+        defer { zcashlc_free_migration_note_split_proposal(proposalPtr) }
+
+        return proposalPtr.pointee.toNoteSplitProposal()
+    }
+
+    @DBActor
+    func migrationSignNoteSplit(
+        proposal: NoteSplitProposal,
+        usk: UnifiedSpendingKey,
+        for account: AccountUUID
+    ) async throws -> PreparedMigrationTransfer {
+        let outputValues = proposal.outputNotes.map { $0.amount }
+
+        let preparedPtr = zcashlc_migration_sign_note_split(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId,
+            outputValues,
+            UInt(outputValues.count),
+            proposal.fee.amount,
+            usk.bytes,
+            UInt(usk.bytes.count)
+        )
+
+        guard let preparedPtr else {
+            throw ZcashError.rustMigrationSignNoteSplit(lastErrorMessage(fallback: "`migrationSignNoteSplit` failed with unknown error"))
+        }
+
+        defer { zcashlc_free_migration_prepared_transfer(preparedPtr) }
+
+        guard let prepared = preparedPtr.pointee.unsafeToPreparedMigrationTransfer() else {
+            throw ZcashError.rustMigrationSignNoteSplit(
+                lastErrorMessage(fallback: "`migrationSignNoteSplit` returned a malformed prepared transfer")
+            )
+        }
+
+        return prepared
+    }
+
+    @DBActor
+    func migrationResidualAfterMigration(for account: AccountUUID) async throws -> Zatoshi? {
+        let residual = zcashlc_migration_residual_after_migration(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        // `-1` overloads "legitimately no residual" and "error"; check last-error to disambiguate.
+        if residual < 0 {
+            if zcashlc_last_error_length() > 0 {
+                throw ZcashError.rustMigrationResidualAfterMigration(
+                    lastErrorMessage(fallback: "`migrationResidualAfterMigration` failed with unknown error")
+                )
+            }
+
+            return nil
+        }
+
+        return Zatoshi(residual)
+    }
+
+    @DBActor
+    func migrationProposeTransfers(includeResidual: Bool, for account: AccountUUID) async throws -> MigrationSchedule {
+        let schedulePtr = zcashlc_migration_propose_transfers(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId,
+            includeResidual
+        )
+
+        guard let schedulePtr else {
+            throw ZcashError.rustMigrationProposeTransfers(
+                lastErrorMessage(fallback: "`migrationProposeTransfers` failed with unknown error")
+            )
+        }
+
+        defer { zcashlc_free_migration_schedule(schedulePtr) }
+
+        guard let schedule = schedulePtr.pointee.unsafeToMigrationSchedule() else {
+            throw ZcashError.rustMigrationProposeTransfers(
+                lastErrorMessage(fallback: "`migrationProposeTransfers` returned a malformed schedule")
+            )
+        }
+
+        return schedule
+    }
+
+    @DBActor
+    func migrationProposeImmediateTransfers(for account: AccountUUID) async throws -> MigrationSchedule {
+        let schedulePtr = zcashlc_migration_propose_immediate_transfers(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        guard let schedulePtr else {
+            throw ZcashError.rustMigrationProposeImmediateTransfers(
+                lastErrorMessage(fallback: "`migrationProposeImmediateTransfers` failed with unknown error")
+            )
+        }
+
+        defer { zcashlc_free_migration_schedule(schedulePtr) }
+
+        guard let schedule = schedulePtr.pointee.unsafeToMigrationSchedule() else {
+            throw ZcashError.rustMigrationProposeImmediateTransfers(
+                lastErrorMessage(fallback: "`migrationProposeImmediateTransfers` returned a malformed schedule")
+            )
+        }
+
+        return schedule
+    }
+
+    @DBActor
+    func migrationSignAndStoreSchedule(
+        _ schedule: MigrationSchedule,
+        usk: UnifiedSpendingKey,
+        for account: AccountUUID
+    ) async throws {
+        guard let estimatedDurationHours = UInt32(exactly: schedule.estimatedDurationHours) else {
+            throw ZcashError.rustMigrationSignAndStoreSchedule(
+                "`estimatedDurationHours` \(schedule.estimatedDurationHours) does not fit in UInt32"
+            )
+        }
+
+        let idsCStrings = makeCStrings(schedule.transfers.map { $0.id })
+        defer { freeCStrings(idsCStrings) }
+        let idsConstPointers = constPointers(idsCStrings)
+
+        let amounts = schedule.transfers.map { $0.amount.amount }
+        let anchorHeights = schedule.transfers.map { Int64($0.anchorHeight) }
+        let nextExecutableAfterHeights = schedule.transfers.map { Int64($0.nextExecutableAfterHeight) }
+        let expiryHeights = schedule.transfers.map { Int64($0.expiryHeight) }
+
+        let success = idsConstPointers.withUnsafeBufferPointer { idsPtr in
+            zcashlc_migration_sign_and_store_schedule(
+                dbData.0,
+                dbData.1,
+                account.id,
+                networkType.networkId,
+                idsPtr.baseAddress,
+                UInt(idsPtr.count),
+                amounts,
+                anchorHeights,
+                nextExecutableAfterHeights,
+                expiryHeights,
+                estimatedDurationHours,
+                usk.bytes,
+                UInt(usk.bytes.count)
+            )
+        }
+
+        guard success else {
+            throw ZcashError.rustMigrationSignAndStoreSchedule(
+                lastErrorMessage(fallback: "`migrationSignAndStoreSchedule` failed with unknown error")
+            )
+        }
+    }
+
+    @DBActor
+    func migrationNextDueTransfer(for account: AccountUUID) async throws -> PreparedMigrationTransfer? {
+        let preparedPtr = zcashlc_migration_next_due_transfer(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        guard let preparedPtr else {
+            throw ZcashError.rustMigrationNextDueTransfer(lastErrorMessage(fallback: "`migrationNextDueTransfer` failed with unknown error"))
+        }
+
+        defer { zcashlc_free_migration_prepared_transfer(preparedPtr) }
+
+        return preparedPtr.pointee.unsafeToPreparedMigrationTransfer()
+    }
+
+    @DBActor
+    func migrationExtractBroadcastTx(pczt: Data, for account: AccountUUID) async throws -> Data {
+        let pcztBytes = pczt.bytes
+
+        let txPtr = zcashlc_migration_extract_broadcast_tx(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId,
+            pcztBytes,
+            UInt(pcztBytes.count)
+        )
+
+        guard let txPtr else {
+            throw ZcashError.rustMigrationExtractBroadcastTx(
+                lastErrorMessage(fallback: "`migrationExtractBroadcastTx` failed with unknown error")
+            )
+        }
+
+        defer { zcashlc_free_boxed_slice(txPtr) }
+
+        return Data(bytes: txPtr.pointee.ptr, count: Int(txPtr.pointee.len))
+    }
+
+    @DBActor
+    func migrationRecordTransferResult(
+        transferId: String,
+        result: MigrationTransferResult,
+        for account: AccountUUID
+    ) async throws {
+        let resultTag: Int32
+        var retryable = false
+        var txidBytes: [UInt8]?
+
+        switch result {
+        case .success(let txId):
+            // `txId` is the display-form hex string (see `MigrationTransferResult.success`); the
+            // FFI wants the raw 32-byte internal-order id, so round-trip it through `TxId`, which
+            // both validates the length and undoes the display byte-reversal.
+            guard let parsedTxId = try? TxId(txId), parsedTxId.id.count == 32 else {
+                throw ZcashError.migrationInvalidTxId(txId)
+            }
+
+            resultTag = 0
+            txidBytes = parsedTxId.id
+        case .networkError(let isRetryable):
+            resultTag = 1
+            retryable = isRetryable
+        case .invalidNote:
+            resultTag = 2
+        case .expired:
+            resultTag = 3
+        }
+
+        let success = zcashlc_migration_record_transfer_result(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId,
+            [CChar](transferId.utf8CString),
+            resultTag,
+            retryable,
+            txidBytes
+        )
+
+        guard success else {
+            throw ZcashError.rustMigrationRecordTransferResult(
+                lastErrorMessage(fallback: "`migrationRecordTransferResult` failed with unknown error")
+            )
+        }
+    }
+
+    @DBActor
+    func migrationIsSyncRequired(for account: AccountUUID) async throws -> Bool {
+        let syncRequired = zcashlc_migration_is_sync_required(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        // `false` overloads "legitimately not required" and "error"; check last-error to disambiguate.
+        if !syncRequired, zcashlc_last_error_length() > 0 {
+            throw ZcashError.rustMigrationIsSyncRequired(
+                lastErrorMessage(fallback: "`migrationIsSyncRequired` failed with unknown error")
+            )
+        }
+
+        return syncRequired
+    }
+
+    @DBActor
+    func migrationRestartStep(includeResidual: Bool, for account: AccountUUID) async throws -> MigrationSchedule {
+        let schedulePtr = zcashlc_migration_restart_step(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId,
+            includeResidual
+        )
+
+        guard let schedulePtr else {
+            throw ZcashError.rustMigrationRestartStep(lastErrorMessage(fallback: "`migrationRestartStep` failed with unknown error"))
+        }
+
+        defer { zcashlc_free_migration_schedule(schedulePtr) }
+
+        guard let schedule = schedulePtr.pointee.unsafeToMigrationSchedule() else {
+            throw ZcashError.rustMigrationRestartStep(lastErrorMessage(fallback: "`migrationRestartStep` returned a malformed schedule"))
+        }
+
+        return schedule
+    }
+
+    @DBActor
+    func migrationRefreshStaleTransfers(
+        usk: UnifiedSpendingKey,
+        includeResidual: Bool,
+        for account: AccountUUID
+    ) async throws -> UInt32 {
+        let refreshed = zcashlc_migration_refresh_stale_transfers(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId,
+            usk.bytes,
+            UInt(usk.bytes.count),
+            includeResidual
+        )
+
+        // Unlike the bool/`-1`-overloaded query calls above, `-1` here is an unambiguous error
+        // sentinel: a refreshed-transfer count can never legitimately be negative.
+        guard refreshed >= 0 else {
+            throw ZcashError.rustMigrationRefreshStaleTransfers(
+                lastErrorMessage(fallback: "`migrationRefreshStaleTransfers` failed with unknown error")
+            )
+        }
+
+        return UInt32(refreshed)
+    }
+
+    @DBActor
+    func migrationCreateUnsignedNoteSplitPczt(for account: AccountUUID) async throws -> Data {
+        let pcztPtr = zcashlc_migration_create_unsigned_note_split_pczt(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        guard let pcztPtr else {
+            throw ZcashError.rustMigrationCreateUnsignedNoteSplitPczt(
+                lastErrorMessage(fallback: "`migrationCreateUnsignedNoteSplitPczt` failed with unknown error")
+            )
+        }
+
+        defer { zcashlc_free_boxed_slice(pcztPtr) }
+
+        return Data(bytes: pcztPtr.pointee.ptr, count: Int(pcztPtr.pointee.len))
+    }
+
+    @DBActor
+    func migrationStoreSignedNoteSplitPczt(_ pczt: Data, for account: AccountUUID) async throws -> PreparedMigrationTransfer {
+        let signedBytes = pczt.bytes
+
+        let preparedPtr = zcashlc_migration_store_signed_note_split_pczt(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId,
+            signedBytes,
+            UInt(signedBytes.count)
+        )
+
+        guard let preparedPtr else {
+            throw ZcashError.rustMigrationStoreSignedNoteSplitPczt(
+                lastErrorMessage(fallback: "`migrationStoreSignedNoteSplitPczt` failed with unknown error")
+            )
+        }
+
+        defer { zcashlc_free_migration_prepared_transfer(preparedPtr) }
+
+        guard let prepared = preparedPtr.pointee.unsafeToPreparedMigrationTransfer() else {
+            throw ZcashError.rustMigrationStoreSignedNoteSplitPczt(
+                lastErrorMessage(fallback: "`migrationStoreSignedNoteSplitPczt` returned a malformed prepared transfer")
+            )
+        }
+
+        return prepared
+    }
+
+    @DBActor
+    func migrationCreateUnsignedTransferPczts(
+        for schedule: MigrationSchedule,
+        for account: AccountUUID
+    ) async throws -> [MigrationUnsignedTransferPczt] {
+        guard let estimatedDurationHours = UInt32(exactly: schedule.estimatedDurationHours) else {
+            throw ZcashError.rustMigrationCreateUnsignedTransferPczts(
+                "`estimatedDurationHours` \(schedule.estimatedDurationHours) does not fit in UInt32"
+            )
+        }
+
+        let idsCStrings = makeCStrings(schedule.transfers.map { $0.id })
+        defer { freeCStrings(idsCStrings) }
+        let idsConstPointers = constPointers(idsCStrings)
+
+        let amounts = schedule.transfers.map { $0.amount.amount }
+        let anchorHeights = schedule.transfers.map { Int64($0.anchorHeight) }
+        let nextExecutableAfterHeights = schedule.transfers.map { Int64($0.nextExecutableAfterHeight) }
+        let expiryHeights = schedule.transfers.map { Int64($0.expiryHeight) }
+
+        let pcztsPtr = idsConstPointers.withUnsafeBufferPointer { idsPtr in
+            zcashlc_migration_create_unsigned_transfer_pczts(
+                dbData.0,
+                dbData.1,
+                account.id,
+                networkType.networkId,
+                idsPtr.baseAddress,
+                UInt(idsPtr.count),
+                amounts,
+                anchorHeights,
+                nextExecutableAfterHeights,
+                expiryHeights,
+                estimatedDurationHours
+            )
+        }
+
+        guard let pcztsPtr else {
+            throw ZcashError.rustMigrationCreateUnsignedTransferPczts(
+                lastErrorMessage(fallback: "`migrationCreateUnsignedTransferPczts` failed with unknown error")
+            )
+        }
+
+        defer { zcashlc_free_migration_unsigned_transfer_pczts(pcztsPtr) }
+
+        var unsignedPczts: [MigrationUnsignedTransferPczt] = []
+        unsignedPczts.reserveCapacity(Int(pcztsPtr.pointee.len))
+
+        for index in 0 ..< Int(pcztsPtr.pointee.len) {
+            guard let unsignedPczt = pcztsPtr.pointee.ptr.advanced(by: index).pointee.unsafeToMigrationUnsignedTransferPczt() else {
+                throw ZcashError.rustMigrationCreateUnsignedTransferPczts(
+                    lastErrorMessage(fallback: "`migrationCreateUnsignedTransferPczts` returned a malformed pczt")
+                )
+            }
+
+            unsignedPczts.append(unsignedPczt)
+        }
+
+        return unsignedPczts
+    }
+
+    @DBActor
+    func migrationStoreSignedSchedulePczts(_ signed: [MigrationSignedTransferPczt], for account: AccountUUID) async throws {
+        let idsCStrings = makeCStrings(signed.map { $0.id })
+        defer { freeCStrings(idsCStrings) }
+        let idsConstPointers = constPointers(idsCStrings)
+
+        let pcztBuffers: [UnsafeMutablePointer<UInt8>] = signed.map { transfer in
+            let contiguousBytes = ContiguousArray(transfer.pczt.bytes)
+            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: contiguousBytes.count)
+
+            contiguousBytes.withUnsafeBufferPointer { bytesPtr in
+                if let baseAddress = bytesPtr.baseAddress {
+                    buffer.initialize(from: baseAddress, count: bytesPtr.count)
+                }
+            }
+
+            return buffer
+        }
+        defer { pcztBuffers.forEach { $0.deallocate() } }
+
+        let pcztPointers: [UnsafePointer<UInt8>?] = pcztBuffers.map { UnsafePointer($0) }
+        let pcztLens: [UInt] = signed.map { UInt($0.pczt.count) }
+
+        let success = idsConstPointers.withUnsafeBufferPointer { idsPtr in
+            pcztPointers.withUnsafeBufferPointer { pcztsPtr in
+                pcztLens.withUnsafeBufferPointer { lensPtr in
+                    zcashlc_migration_store_signed_schedule_pczts(
+                        dbData.0,
+                        dbData.1,
+                        account.id,
+                        networkType.networkId,
+                        idsPtr.baseAddress,
+                        UInt(idsPtr.count),
+                        pcztsPtr.baseAddress,
+                        lensPtr.baseAddress
+                    )
+                }
+            }
+        }
+
+        guard success else {
+            throw ZcashError.rustMigrationStoreSignedSchedulePczts(
+                lastErrorMessage(fallback: "`migrationStoreSignedSchedulePczts` failed with unknown error")
+            )
+        }
+    }
+
+    /// The NU6.3 (Ironwood) activation height for `networkType`, or `nil` when NU6.3 is unset for
+    /// that network. Stateless (no db access).
+    ///
+    /// - Note: The underlying FFI also returns `-1` (indistinguishable from "unset") for a network
+    ///   id outside `{testnet, mainnet}` (e.g. `.regtest`), and sets `zcashlc_last_error_message`
+    ///   in that case. Unlike the instance methods above, this wrapper does not disambiguate the
+    ///   two and always maps `-1` to `nil` — callers are expected to pass `.testnet`/`.mainnet`.
+    static func ironwoodActivationHeight(networkType: NetworkType) -> BlockHeight? {
+        let height = zcashlc_ironwood_activation_height(networkType.networkId)
+
+        guard height >= 0 else { return nil }
+
+        return BlockHeight(height)
+    }
 }
 
 private extension ZcashRustBackend {
@@ -1610,6 +2218,176 @@ extension FfiScanProgress {
             denominator: self.denominator
         )
     }
+}
+
+extension FfiMigrationProgress {
+    /// Converts an [`FfiMigrationProgress`] into a [`MigrationProgress`], or `nil` when
+    /// `is_present` is `false` (no migration currently in progress).
+    func unsafeToMigrationProgress() -> MigrationProgress? {
+        guard is_present else { return nil }
+
+        return MigrationProgress(
+            completedTransfers: Int(completed_transfers),
+            totalTransfers: Int(total_transfers),
+            remainingOrchard: Zatoshi(remaining_orchard_value),
+            nextTransferReadyAtHeight: next_transfer_ready_at_height >= 0 ? BlockHeight(next_transfer_ready_at_height) : nil
+        )
+    }
+}
+
+extension FfiAttentionReason {
+    /// Converts an [`FfiAttentionReason`] into a [`MigrationAttentionReason`], or `nil` for an
+    /// unrecognized tag or a missing `transfer_id` (should not happen; defensive only).
+    func unsafeToMigrationAttentionReason() -> MigrationAttentionReason? {
+        switch tag {
+        case 0:
+            guard
+                let transferIdPtr = invalid_transfer.transfer_id,
+                let transferId = String(validatingUTF8: transferIdPtr)
+            else {
+                return nil
+            }
+
+            return .invalidTransfer(transferId: transferId)
+        case 1:
+            return .transferExpired
+        case 2:
+            return .syncRequiredBeforeNext
+        default:
+            return nil
+        }
+    }
+}
+
+extension FfiMigrationState {
+    /// Converts an [`FfiMigrationState`] into a [`MigrationState`], or `nil` for an unrecognized
+    /// tag or malformed payload (should not happen; defensive only).
+    func unsafeToMigrationState() -> MigrationState? {
+        switch tag {
+        case 0:
+            return .notStarted
+        case 1:
+            return .splitPendingConfirmation
+        case 2:
+            return .readyToPropose
+        case 3:
+            guard let progress = in_progress.unsafeToMigrationProgress() else { return nil }
+            return .inProgress(progress)
+        case 4:
+            guard let reason = requires_attention.unsafeToMigrationAttentionReason() else { return nil }
+            return .requiresAttention(reason)
+        case 5:
+            return .complete
+        default:
+            return nil
+        }
+    }
+}
+
+extension FfiNoteSplitProposal {
+    /// Converts an [`FfiNoteSplitProposal`] into a [`NoteSplitProposal`].
+    func toNoteSplitProposal() -> NoteSplitProposal {
+        var outputNotes: [Zatoshi] = []
+        outputNotes.reserveCapacity(Int(output_values_len))
+
+        for index in 0 ..< Int(output_values_len) {
+            outputNotes.append(Zatoshi(output_values.advanced(by: index).pointee))
+        }
+
+        return NoteSplitProposal(outputNotes: outputNotes, fee: Zatoshi(fee))
+    }
+}
+
+extension FfiPreparedTransfer {
+    /// Converts an [`FfiPreparedTransfer`] into a [`PreparedMigrationTransfer`], or `nil` for the
+    /// "nothing due" sentinel (`id` and `pczt` both null).
+    func unsafeToPreparedMigrationTransfer() -> PreparedMigrationTransfer? {
+        guard
+            let idPtr = id,
+            let pcztPtr = pczt,
+            let transferId = String(validatingUTF8: idPtr)
+        else {
+            return nil
+        }
+
+        return PreparedMigrationTransfer(
+            id: transferId,
+            txid: Data(FfiTxId(tuple: txid).array),
+            pczt: Data(bytes: pcztPtr, count: Int(pczt_len))
+        )
+    }
+}
+
+extension FfiTransferProposal {
+    /// Converts an [`FfiTransferProposal`] into a [`MigrationTransferProposal`], or `nil` for a
+    /// missing `id` (should not happen; defensive only).
+    func unsafeToMigrationTransferProposal() -> MigrationTransferProposal? {
+        guard let idPtr = id, let transferId = String(validatingUTF8: idPtr) else { return nil }
+
+        return MigrationTransferProposal(
+            id: transferId,
+            amount: Zatoshi(amount),
+            anchorHeight: BlockHeight(anchor_height),
+            nextExecutableAfterHeight: BlockHeight(next_executable_after_height),
+            expiryHeight: BlockHeight(expiry_height)
+        )
+    }
+}
+
+extension FfiMigrationSchedule {
+    /// Converts an [`FfiMigrationSchedule`] into a [`MigrationSchedule`], or `nil` if any transfer
+    /// in the array fails to decode (should not happen; defensive only).
+    func unsafeToMigrationSchedule() -> MigrationSchedule? {
+        var proposals: [MigrationTransferProposal] = []
+        proposals.reserveCapacity(Int(transfers_len))
+
+        for index in 0 ..< Int(transfers_len) {
+            guard let proposal = transfers.advanced(by: index).pointee.unsafeToMigrationTransferProposal() else {
+                return nil
+            }
+
+            proposals.append(proposal)
+        }
+
+        return MigrationSchedule(transfers: proposals, estimatedDurationHours: Int(estimated_duration_hours))
+    }
+}
+
+extension FfiUnsignedTransferPczt {
+    /// Converts an [`FfiUnsignedTransferPczt`] into a [`MigrationUnsignedTransferPczt`], or `nil`
+    /// for a missing `id`/`pczt` (should not happen; defensive only).
+    func unsafeToMigrationUnsignedTransferPczt() -> MigrationUnsignedTransferPczt? {
+        guard
+            let idPtr = id,
+            let pcztPtr = pczt,
+            let transferId = String(validatingUTF8: idPtr)
+        else {
+            return nil
+        }
+
+        return MigrationUnsignedTransferPczt(
+            id: transferId,
+            pczt: Data(bytes: pcztPtr, count: Int(pczt_len))
+        )
+    }
+}
+
+/// Duplicates each string into an owned, null-terminated C string for a `const char *const *` FFI
+/// argument. Pair with `freeCStrings` once the call using them returns.
+private func makeCStrings(_ strings: [String]) -> [UnsafeMutablePointer<CChar>?] {
+    strings.map { strdup($0) }
+}
+
+/// Frees the C strings allocated by `makeCStrings`.
+private func freeCStrings(_ pointers: [UnsafeMutablePointer<CChar>?]) {
+    pointers.forEach { free($0) }
+}
+
+/// Views `makeCStrings`-owned pointers as `UnsafePointer<CChar>?`, matching the `const char *`
+/// element type a `const char *const *` FFI argument expects (the owning array stays
+/// `UnsafeMutablePointer` so `freeCStrings` can free it).
+private func constPointers(_ owned: [UnsafeMutablePointer<CChar>?]) -> [UnsafePointer<CChar>?] {
+    owned.map { pointer in pointer.map { UnsafePointer($0) } }
 }
 
 // swiftlint:disable large_tuple line_length file_length
