@@ -69,24 +69,113 @@ final class MigrationLogicTests: ZcashTestCase {
         XCTAssertTrue(gate.currentlyBlocked(hasOverdue: true))
     }
 
-    func testGateCorruptFileReadsAsNoGate() throws {
-        let gate = makeGate(account: accountA, clock: TestClock(referenceDate))
+    func testCorruptFileAtInitReadsAsNoGate() throws {
+        // Written BEFORE construction: finding 14's in-memory `resumeAt` cache is loaded from the
+        // file exactly once, at init, so this is the only point at which corrupt content is parsed.
         let fileURL = testGeneralStorageDirectory.appendingPathComponent(MigrationSyncGate.fileName(accountUUID: accountA))
         try Data("not json at all".utf8).write(to: fileURL)
+
+        let gate = makeGate(account: accountA, clock: TestClock(referenceDate))
 
         XCTAssertNil(gate.currentResumeAt())
         XCTAssertFalse(gate.currentlyBlocked(hasOverdue: false))
     }
 
+    /// Finding 14: `currentResumeAt()`/`currentlyBlocked` read the in-memory `resumeAt` cache, not a
+    /// fresh file read every call -- a write to the gate file from something other than this gate
+    /// instance must not change what THIS instance reports until its OWN `markBroadcast()` updates
+    /// the cache. Stands the violation up with a second `MigrationSyncGate` over the SAME file
+    /// (deliberately breaking the documented single-writer assumption) so the write is genuinely
+    /// out-of-band and genuinely observable if reads went to disk: a "read fresh every call"
+    /// implementation would pick it up, a cached one will not. Was
+    /// `testGateCorruptFileReadsAsNoGate` pre-finding-14, when every read re-parsed the file fresh;
+    /// the corrupt-JSON coverage that test used to provide now lives in
+    /// `testCorruptFileAtInitReadsAsNoGate` above (corrupt content is only ever parsed at init).
+    func testCurrentResumeAtIgnoresAnOutOfBandFileChangeAfterInit() throws {
+        let gate = makeGate(account: accountA, clock: TestClock(referenceDate))
+        XCTAssertNil(gate.currentResumeAt(), "precondition: no buffer yet")
+
+        // A second gate instance over the same account/directory (hence the same file) marks a fresh
+        // broadcast -- a valid, non-nil resumeAt written out-of-band from the first gate's viewpoint.
+        let otherProcessGate = makeGate(account: accountA, clock: TestClock(referenceDate))
+        otherProcessGate.markBroadcast()
+
+        XCTAssertNil(gate.currentResumeAt(), "an out-of-band file write after init must not change the cached answer")
+        XCTAssertFalse(gate.currentlyBlocked(hasOverdue: false))
+    }
+
+    /// Finding 14: the in-memory `resumeAt` cache is loaded from the gate file once, at init -- a
+    /// value persisted by an earlier gate instance (standing in for a previous process launch) must
+    /// be honored by a fresh instance over the same file, before that fresh instance's own
+    /// `markBroadcast()` ever runs.
+    func testMemoryCacheHonorsAPreExistingFileValueAtInit() throws {
+        let clock = TestClock(referenceDate)
+        let firstLaunchGate = makeGate(account: accountA, clock: clock)
+        firstLaunchGate.markBroadcast()
+        let persistedResumeAt = try XCTUnwrap(firstLaunchGate.currentResumeAt())
+
+        let secondLaunchGate = makeGate(account: accountA, clock: clock)
+
+        XCTAssertEqual(secondLaunchGate.currentResumeAt(), persistedResumeAt)
+        XCTAssertTrue(secondLaunchGate.currentlyBlocked(hasOverdue: false))
+    }
+
+    // MARK: - Ticker gated on subscribers
+
+    /// Finding 14: the ticker must do zero periodic work with no subscriber attached, start
+    /// evaluating on the first subscriber (0 -> 1), and stop again once the last one detaches (1 -> 0)
+    /// -- the `overdueProvider` invocation count freezes rather than merely slowing down. A very
+    /// short `tickInterval` keeps the "prove nothing fires" waits fast; unlike `now`, the ticker's
+    /// inter-tick delay is real wall-clock sleep, not injected, so those two waits are real-time
+    /// (mirrors the inverted-expectation style already used by
+    /// `testStaleRecomputeIsDroppedInFavorOfAFresherPublishedValue` above).
+    func testTickerTicksOnlyWhileSubscribed() async throws {
+        let counter = CallCountingOverdueProvider()
+        let tickedAtLeastTwice = expectation(description: "ticker evaluates at least twice while subscribed")
+        let gate = MigrationSyncGate(
+            directory: testGeneralStorageDirectory,
+            accountUUID: accountA,
+            bufferDuration: buffer,
+            tickInterval: 0.02,
+            overdueProvider: {
+                let count = await counter.increment()
+                if count == 2 { tickedAtLeastTwice.fulfill() }
+                return false
+            },
+            logger: logger
+        )
+
+        // No subscriber yet: several tick intervals' worth of real time must produce zero calls.
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let countBeforeSubscribing = await counter.count
+        XCTAssertEqual(countBeforeSubscribing, 0, "the ticker must not run with no subscriber attached")
+
+        // Attaching a subscriber starts evaluation.
+        let cancellable = gate.blockedStream.sink { _ in }
+        await fulfillment(of: [tickedAtLeastTwice], timeout: 2)
+
+        // Detaching stops it: the invocation count must stop growing across a further quiet period.
+        cancellable.cancel()
+        // A tick may already be in flight at the moment of cancellation; let it settle before
+        // snapshotting the count both sides of the quiet period.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let countAfterCancel = await counter.count
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let countAfterQuietPeriod = await counter.count
+        XCTAssertEqual(countAfterQuietPeriod, countAfterCancel, "the ticker must stop once the last subscriber detaches")
+    }
+
     // MARK: - Concurrent send serialization
 
-    /// Reproduces finding 7's race directly: the ticker's very first recompute (started at
-    /// construction) is held suspended in `overdueProvider` -- standing in for "a tick suspended when
-    /// a broadcast lands" -- while a second, later-started `markBroadcast()`-triggered recompute
-    /// resolves immediately and publishes a fresher value. Releasing the stale first recompute (with
-    /// an answer engineered to compute a *different* `blocked` value, so `removeDuplicates()` can't
-    /// accidentally be the thing hiding the bug) must not publish a third, stale emission: latest-wins,
-    /// and a recompute that started earlier but finishes later is dropped.
+    /// Reproduces finding 7's race directly: the ticker's very first recompute -- generation 1,
+    /// started by subscribing below (finding 14 gates the ticker on the first subscriber; it no
+    /// longer starts at construction) -- is held suspended in `overdueProvider`, standing in for "a
+    /// tick suspended when a broadcast lands", while a second, later-started `markBroadcast()`-
+    /// triggered recompute resolves immediately and publishes a fresher value. Releasing the stale
+    /// first recompute (with an answer engineered to compute a *different* `blocked` value, so
+    /// `removeDuplicates()` can't accidentally be the thing hiding the bug) must not publish a third,
+    /// stale emission: latest-wins, and a recompute that started earlier but finishes later is
+    /// dropped.
     func testStaleRecomputeIsDroppedInFavorOfAFresherPublishedValue() async throws {
         let clock = TestClock(referenceDate)
         let provider = GatedOverdueProvider()
@@ -101,20 +190,22 @@ final class MigrationLogicTests: ZcashTestCase {
             logger: logger
         )
 
-        // The ticker's startup recompute is generation 1: hold it suspended in `overdueProvider`,
-        // unresolved, until we explicitly release it below.
-        await provider.waitUntilWaiting()
-
         var received: [Bool] = []
         let freshValuePublished = expectation(description: "fresher value published")
         let noStaleValuePublished = expectation(description: "a stale third value must not publish")
         noStaleValuePublished.isInverted = true
+        // Subscribing is what starts the ticker (finding 14): this kicks off generation 1, which
+        // immediately suspends in `overdueProvider` below.
         let cancellable = gate.blockedStream.sink { value in
             received.append(value)
             if received.count == 2 { freshValuePublished.fulfill() }
             if received.count >= 3 { noStaleValuePublished.fulfill() }
         }
         defer { cancellable.cancel() }
+
+        // Generation 1 is now in flight (started by the subscription above): wait for it to be
+        // suspended in `overdueProvider`, unresolved, until we explicitly release it below.
+        await provider.waitUntilWaiting()
 
         // Generation 2: queued ahead of time, so `next()` returns immediately (no suspension) and
         // this recompute -- started AFTER generation 1 -- finishes and publishes FIRST.
@@ -544,6 +635,20 @@ private actor GatedOverdueProvider {
         await withCheckedContinuation { continuation in
             suspensionSignals.append(continuation)
         }
+    }
+}
+
+/// A trivial, always-immediately-resolving `overdueProvider` double that just counts calls -- used
+/// to pin finding 14's subscription-gated ticker (``MigrationLogicTests/testTickerTicksOnlyWhileSubscribed()``):
+/// unlike `GatedOverdueProvider`, nothing here ever suspends, so the count only grows when the
+/// ticker itself actually decides to tick.
+private actor CallCountingOverdueProvider {
+    private(set) var count = 0
+
+    @discardableResult
+    func increment() -> Int {
+        count += 1
+        return count
     }
 }
 
