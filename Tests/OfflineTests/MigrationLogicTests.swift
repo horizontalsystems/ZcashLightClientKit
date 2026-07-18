@@ -210,6 +210,55 @@ final class MigrationLogicTests: ZcashTestCase {
         XCTAssertNil(OrchardMigration.nextPendingProposal(schedule: Self.makeSchedule(count: 0), completedTransfers: 0))
     }
 
+    // MARK: - Broadcast composition (I1 canary)
+
+    /// Canary for the privacy-critical composition in `OrchardMigration.broadcastAndRecord`: a
+    /// pre-broadcast Tor failure must fail closed — throw, record nothing, and never start the
+    /// privacy buffer. Drives the real actor through the ``MigrationBroadcasting`` seam (a fake
+    /// transport), a real ``MigrationSyncGate``, and a welding mock, so a future regression that
+    /// reorders "record" before "broadcast", or adds a direct-transport fallback on Tor failure, would
+    /// turn this test red.
+    func testExecuteNextPendingTransferFailsClosedOnTorUnavailableWithoutRecordingOrGating() async throws {
+        let prepared = PreparedMigrationTransfer(
+            id: "transfer-0",
+            txid: Data(repeating: 0xAB, count: 32),
+            pczt: Data([0x01, 0x02])
+        )
+        let welding = ZcashRustBackendWeldingMock()
+        welding.migrationNextDueTransferForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x03, 0x04])
+        // A no-op closure: if the fail-closed guard regresses and this ends up called anyway, it
+        // completes instead of crashing the process, so the call-count assertion below fails cleanly
+        // rather than taking the whole test run down with it.
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+
+        let fakeBroadcaster = FailClosedBroadcaster()
+        let gate = makeGate(account: accountA, clock: TestClock(referenceDate))
+
+        let migration = OrchardMigration(
+            welding: welding,
+            accountUUID: accountA,
+            defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
+            broadcaster: fakeBroadcaster,
+            syncGate: gate,
+            scheduleCache: makeCache(account: accountA),
+            logger: logger
+        )
+
+        do {
+            _ = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: true))
+            XCTFail("Expected migrationTorUnavailable to be thrown")
+        } catch ZcashError.migrationTorUnavailable {
+            // expected
+        } catch {
+            XCTFail("Expected migrationTorUnavailable but got \(error)")
+        }
+
+        XCTAssertEqual(fakeBroadcaster.broadcastCallCount, 1)
+        XCTAssertFalse(welding.migrationRecordTransferResultTransferIdResultForCalled)
+        XCTAssertNil(gate.currentResumeAt())
+    }
+
     // MARK: - Helpers
 
     private func makeGate(account: AccountUUID, clock: TestClock) -> MigrationSyncGate {
@@ -253,5 +302,21 @@ private final class TestClock: @unchecked Sendable {
 
     init(_ now: Date) {
         self.now = now
+    }
+}
+
+/// A fake ``MigrationBroadcasting`` that always fails closed with `migrationTorUnavailable`, as the
+/// real ``MigrationBroadcaster`` does on a pre-submit Tor failure. Lets the composition test drive
+/// `OrchardMigration` without any real network I/O.
+private final class FailClosedBroadcaster: MigrationBroadcasting {
+    private(set) var broadcastCallCount = 0
+
+    func broadcast(
+        rawTransaction: Data,
+        to endpoint: LightWalletEndpoint,
+        useTor: Bool
+    ) async throws -> MigrationBroadcastOutcome {
+        broadcastCallCount += 1
+        throw ZcashError.migrationTorUnavailable
     }
 }

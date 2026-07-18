@@ -17,6 +17,22 @@ enum MigrationBroadcastOutcome: Equatable {
     case transportError
 }
 
+/// The broadcast entry point `OrchardMigration` depends on.
+///
+/// Exists so tests can substitute a fake transport for ``MigrationBroadcaster``'s real network I/O
+/// without changing how `OrchardMigration` is composed. `MigrationBroadcaster` is the only production
+/// conformer.
+protocol MigrationBroadcasting {
+    /// Submits `rawTransaction` to `endpoint` exactly once. See
+    /// ``MigrationBroadcaster/broadcast(rawTransaction:to:useTor:)`` for the full contract (fail-closed
+    /// Tor, throw-vs-return split).
+    func broadcast(
+        rawTransaction: Data,
+        to endpoint: LightWalletEndpoint,
+        useTor: Bool
+    ) async throws -> MigrationBroadcastOutcome
+}
+
 /// Broadcasts one migration transaction to one endpoint, and nothing more.
 ///
 /// This type is deliberately minimal: it does not fetch transactions, retry, race multiple
@@ -35,7 +51,7 @@ enum MigrationBroadcastOutcome: Equatable {
 /// Once the connection is established, a thrown error from the submit RPC is reported as
 /// ``MigrationBroadcastOutcome/transportError`` (a retryable network error), not as a fail-closed
 /// Tor failure.
-actor MigrationBroadcaster {
+actor MigrationBroadcaster: MigrationBroadcasting {
     private let torDirURL: URL
     private let logger: Logger
 

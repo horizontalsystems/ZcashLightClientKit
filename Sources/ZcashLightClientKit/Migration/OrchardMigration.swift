@@ -130,7 +130,7 @@ public actor OrchardMigration {
     private let welding: ZcashRustBackendWelding
     private let accountUUID: AccountUUID
     private let defaultSubmissionEndpoint: LightWalletEndpoint
-    private let broadcaster: MigrationBroadcaster
+    private let broadcaster: any MigrationBroadcasting
     private let syncGate: MigrationSyncGate
     private let scheduleCache: MigrationScheduleCache
     private let logger: Logger
@@ -180,7 +180,7 @@ public actor OrchardMigration {
         welding: ZcashRustBackendWelding,
         accountUUID: AccountUUID,
         defaultSubmissionEndpoint: LightWalletEndpoint,
-        broadcaster: MigrationBroadcaster,
+        broadcaster: any MigrationBroadcasting,
         syncGate: MigrationSyncGate,
         scheduleCache: MigrationScheduleCache,
         logger: Logger
