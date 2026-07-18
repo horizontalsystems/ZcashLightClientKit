@@ -101,6 +101,16 @@ final class MigrationFFITests: XCTestCase {
         XCTAssertNil(nextDue)
     }
 
+    /// Unlike `isNoteSplitNeeded`/`residualAfterMigration` (which read the spendable Orchard balance
+    /// and so throw `NotSynced` on this never-synced fixture), `pendingTransferProposal` short-
+    /// circuits to `Ok(None)` as soon as it sees no active migration run -- it never reaches the
+    /// target-height read. So on a fresh db it marshals as a benign `nil` (a NULL pointer with no
+    /// recorded last-error), not a throw: the pointer-sentinel analog of `nextDueTransfer`'s nil.
+    func testFreshWalletHasNoPendingTransferProposal() async throws {
+        let pending = try await rustBackend.migrationPendingTransferProposal(for: account)
+        XCTAssertNil(pending)
+    }
+
     /// `isNoteSplitNeeded` ultimately reads the spendable Orchard balance (the engine's
     /// `orchard_spendable` -> `pool_balances` -> `get_wallet_summary`), which requires a known chain
     /// tip (`scan_queue` populated by `updateChainTip`/scanning). This fixture never syncs, so
@@ -229,6 +239,13 @@ final class MigrationFFITests: XCTestCase {
         XCTAssertEqual(first, second)
     }
 
+    func testMigrationPendingTransferProposalNilIsStableAcrossRepeatedCalls() async throws {
+        let first = try await rustBackend.migrationPendingTransferProposal(for: account)
+        let second = try await rustBackend.migrationPendingTransferProposal(for: account)
+        XCTAssertNil(first)
+        XCTAssertEqual(first, second)
+    }
+
     func testMigrationResidualAfterMigrationThrowIsStableAcrossRepeatedCalls() async throws {
         for _ in 0..<2 {
             do {
@@ -268,11 +285,12 @@ final class MigrationFFITests: XCTestCase {
 
     /// Constructs a real `OrchardMigration` via the injecting initializer, wired to the SAME
     /// real-FFI-backed welding as the rest of this file (not a mock) plus a real, temp-file-backed
-    /// `MigrationSyncGate`/`MigrationScheduleCache`. On this fresh wallet `migrationNextDueTransfer`
-    /// legitimately returns `nil`, so `executeNextPendingTransfer` must short-circuit before ever
-    /// reaching the broadcaster -- proven here with a fake that fails the assertion (via a
-    /// non-zero call count) rather than the test itself if that contract regresses.
-    func testFreshWalletActorNextPendingTransferAndStoredScheduleAreNilOverRealFFI() async throws {
+    /// `MigrationSyncGate`. On this fresh wallet `migrationNextDueTransfer` legitimately returns
+    /// `nil`, so `executeNextPendingTransfer` must short-circuit before ever reaching the broadcaster
+    /// -- proven here with a fake that fails the assertion (via a non-zero call count) rather than
+    /// the test itself if that contract regresses. `rescheduleOverdueTransfer` likewise resolves
+    /// `nil` (no active run), exercising the engine-backed pending-proposal accessor over real FFI.
+    func testFreshWalletActorNextPendingTransferAndRescheduleAreNilOverRealFFI() async throws {
         let storageDirectory = try makeUniqueStorageDirectory()
         defer { try? FileManager.default.removeItem(at: storageDirectory) }
 
@@ -290,7 +308,6 @@ final class MigrationFFITests: XCTestCase {
                 overdueProvider: { false },
                 logger: logger
             ),
-            scheduleCache: MigrationScheduleCache(directory: storageDirectory, accountUUID: account, logger: logger),
             logger: logger
         )
 
@@ -298,8 +315,8 @@ final class MigrationFFITests: XCTestCase {
         XCTAssertNil(result)
         XCTAssertEqual(broadcaster.broadcastCallCount, 0)
 
-        let stored = await migration.storedSchedule()
-        XCTAssertNil(stored)
+        let rescheduled = try await migration.rescheduleOverdueTransfer()
+        XCTAssertNil(rescheduled)
     }
 
     // MARK: - Helpers

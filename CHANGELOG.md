@@ -7,15 +7,16 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 # Unreleased
 
 ## Added
-- Orchard→Ironwood pool-migration engine: the `zcash_pool_migration` crate is bound through 21 new
+- Orchard→Ironwood pool-migration engine: the `zcash_pool_migration` crate is bound through 22 new
   `zcashlc_migration_*` FFI functions plus the `zcashlc_ironwood_activation_height` helper, and
   exposed as the standalone public actor `OrchardMigration` — deliberately independent of
   `Synchronizer`, so broadcast sessions can run without a synchronizer (sync and broadcast must
   never share a session). The surface covers the migration state machine and progress, note-split
   propose/sign/submit, gradual (randomized-cadence) and immediate schedule proposal,
   one-confirmation `signAndStoreMigrationSchedule`, height-gated background delivery
-  (`executeNextPendingTransfer`), overdue/invalid detection with restart/refresh recovery, the
-  sub-1-ZEC residual opt-in, and an external-signer (PCZT) path for hardware wallets
+  (`executeNextPendingTransfer`), overdue/invalid detection with the engine-backed
+  `pendingTransferProposal` reschedule accessor and restart/refresh recovery, the
+  sub-0.01-ZEC residual opt-in, and an external-signer (PCZT) path for hardware wallets
   (`createUnsignedNoteSplitPCZT` / `storeSignedNoteSplitPCZT` / `createUnsignedTransferPCZTs` /
   `storeSignedSchedulePCZTs`). Migration broadcasts run over a dedicated Tor runtime (own state
   directory `<torDir>/migration_tor`, fresh isolated circuit per submission, independent of the
@@ -27,7 +28,8 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   privacy gate (`isSyncBlocked()` / `syncBlockedStream`, persisted per account,
   `OrchardMigration.privacySyncBufferDuration`). `OrchardMigration.ironwoodActivationHeight(for:)`
   exposes the NU6.3 activation height so hosts can stop hardcoding it. New error codes
-  ZRUST0098–ZRUST0108 and ZRUST0111–ZRUST0122.
+  ZRUST0098–ZRUST0108 and ZRUST0111–ZRUST0123. Schedule persistence after commit is the host's
+  responsibility: the SDK deliberately keeps no local copy of the committed proposal list.
 - Ironwood (NU6.3) receive/sync readiness. The lightwalletd protocol gains the Ironwood fields
   (`CompactTx.ironwoodActions`, `ChainMetadata.ironwoodCommitmentTreeSize`, `TreeState.ironwoodTree`,
   `ShieldedProtocol.ironwood`); `UpdateSubtreeRootsAction` fetches and stores Ironwood subtree roots

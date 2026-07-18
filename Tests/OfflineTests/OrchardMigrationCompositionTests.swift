@@ -4,11 +4,11 @@
 //
 //  Actor-composition tests for `OrchardMigration`, driven through its internal injecting
 //  initializer against `ZcashRustBackendWeldingMock` plus hand-written fakes for the
-//  `MigrationBroadcasting` seam and a real, temp-file-backed `MigrationSyncGate`/
-//  `MigrationScheduleCache` (as established by MigrationLogicTests.swift's I1 canary test). No
-//  network, no real FFI: this file exercises the composition wiring (call order, what gets
-//  recorded, when the sync gate is marked) over those seams, complementing MigrationFFITests.swift
-//  (real FFI) and MigrationLogicTests.swift (pure logic).
+//  `MigrationBroadcasting` seam and a real, temp-file-backed `MigrationSyncGate` (as established by
+//  MigrationLogicTests.swift's I1 canary test). No network, no real FFI: this file exercises the
+//  composition wiring (call order, what gets recorded, when the sync gate is marked) over those
+//  seams, complementing MigrationFFITests.swift (real FFI) and MigrationLogicTests.swift (pure
+//  logic).
 //
 
 import XCTest
@@ -267,34 +267,6 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         XCTAssertEqual(welding.migrationRecordTransferResultTransferIdResultForReceivedArguments?.transferId, prepTransfer.id)
     }
 
-    // MARK: - rescheduleOverdueTransfer
-
-    func testRescheduleOverdueTransferReturnsNextPendingFromCachedScheduleAtProgressCompletedCount() async throws {
-        let schedule = MigrationLogicTests.makeSchedule(count: 3)
-        welding.migrationSignAndStoreScheduleUskForClosure = { _, _, _ in }
-        let migration = makeMigration(broadcaster: ScriptedBroadcaster(script: .throwing(StubEngineError())))
-
-        try await migration.signAndStoreMigrationSchedule(schedule, usk: usk)
-        welding.migrationProgressForReturnValue = MigrationProgress(
-            completedTransfers: 1,
-            totalTransfers: schedule.transfers.count,
-            remainingOrchard: Zatoshi(0),
-            nextTransferReadyAtHeight: nil
-        )
-
-        let next = await migration.rescheduleOverdueTransfer()
-
-        XCTAssertEqual(next, schedule.transfers[1])
-    }
-
-    func testRescheduleOverdueTransferReturnsNilWhenNoScheduleCached() async throws {
-        let migration = makeMigration(broadcaster: ScriptedBroadcaster(script: .throwing(StubEngineError())))
-
-        let next = await migration.rescheduleOverdueTransfer()
-
-        XCTAssertNil(next)
-    }
-
     // MARK: - isSyncBlocked degrade path
 
     /// When the engine's overdue query throws, `isSyncBlocked` must degrade to the persisted
@@ -323,7 +295,6 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
             defaultSubmissionEndpoint: endpoint ?? defaultEndpoint,
             broadcaster: broadcaster,
             syncGate: gate,
-            scheduleCache: makeCache(account: accountA),
             logger: logger
         )
     }
@@ -339,10 +310,6 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
             overdueProvider: { false },
             logger: logger
         )
-    }
-
-    private func makeCache(account: AccountUUID) -> MigrationScheduleCache {
-        MigrationScheduleCache(directory: testGeneralStorageDirectory, accountUUID: account, logger: logger)
     }
 
     private func makePreparedTransfer(id: String) -> PreparedMigrationTransfer {

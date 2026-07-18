@@ -9,11 +9,10 @@ import XCTest
 @testable import ZcashLightClientKit
 
 /// Pure-logic tests for the app-facing migration layer: sync-gate math and file round-trip,
-/// schedule-cache persistence, endpoint resolution, broadcast-result mapping, and reschedule
-/// derivation. No network, no dataDb — every collaborator here is exercised in isolation.
+/// endpoint resolution, broadcast-result mapping, and the reschedule accessor's delegation to the
+/// migration welding. No network, no dataDb — every collaborator here is exercised in isolation.
 final class MigrationLogicTests: ZcashTestCase {
     private let accountA = AccountUUID(id: [UInt8](repeating: 0x11, count: 16))
-    private let accountB = AccountUUID(id: [UInt8](repeating: 0x22, count: 16))
     private let referenceDate = Date(timeIntervalSince1970: 1_700_000_000)
     private let buffer: TimeInterval = 600
 
@@ -79,61 +78,6 @@ final class MigrationLogicTests: ZcashTestCase {
         XCTAssertFalse(gate.currentlyBlocked(hasOverdue: false))
     }
 
-    // MARK: - Schedule cache
-
-    func testScheduleCacheRoundTrip() {
-        let cache = makeCache(account: accountA)
-        let schedule = Self.makeSchedule(count: 3)
-
-        cache.store(schedule)
-
-        XCTAssertEqual(cache.load(), schedule)
-    }
-
-    func testScheduleCacheMissingFileReturnsNil() {
-        let cache = makeCache(account: accountA)
-        XCTAssertNil(cache.load())
-    }
-
-    func testScheduleCacheCorruptFileReturnsNilWithoutThrowing() throws {
-        let cache = makeCache(account: accountA)
-        let fileURL = testGeneralStorageDirectory.appendingPathComponent(MigrationScheduleCache.fileName(accountUUID: accountA))
-        try Data("{ this is not a valid envelope".utf8).write(to: fileURL)
-
-        XCTAssertNil(cache.load())
-    }
-
-    func testScheduleCacheClearRemovesStoredSchedule() {
-        let cache = makeCache(account: accountA)
-        cache.store(Self.makeSchedule(count: 2))
-
-        cache.clear()
-
-        XCTAssertNil(cache.load())
-    }
-
-    func testScheduleCacheFileNamesAreAccountScoped() {
-        let nameA = MigrationScheduleCache.fileName(accountUUID: accountA)
-        let nameB = MigrationScheduleCache.fileName(accountUUID: accountB)
-
-        XCTAssertNotEqual(nameA, nameB)
-        XCTAssertEqual(nameA, "migration_schedule_cache_11111111111111111111111111111111.json")
-        XCTAssertEqual(nameB, "migration_schedule_cache_22222222222222222222222222222222.json")
-    }
-
-    func testScheduleCachesForDifferentAccountsDoNotCollide() {
-        let cacheA = makeCache(account: accountA)
-        let cacheB = makeCache(account: accountB)
-        let scheduleA = Self.makeSchedule(count: 1)
-        let scheduleB = Self.makeSchedule(count: 4)
-
-        cacheA.store(scheduleA)
-        cacheB.store(scheduleB)
-
-        XCTAssertEqual(cacheA.load(), scheduleA)
-        XCTAssertEqual(cacheB.load(), scheduleB)
-    }
-
     // MARK: - Endpoint resolution
 
     func testResolveEndpointFallsBackToDefaultWhenUnset() {
@@ -192,22 +136,48 @@ final class MigrationLogicTests: ZcashTestCase {
         )
     }
 
-    // MARK: - Reschedule derivation
+    // MARK: - Reschedule delegation
 
-    func testRescheduleDerivationReturnsNextPendingMidPlan() {
-        let schedule = Self.makeSchedule(count: 3)
-        let derived = OrchardMigration.nextPendingProposal(schedule: schedule, completedTransfers: 1)
-        XCTAssertEqual(derived, schedule.transfers[1])
+    /// `rescheduleOverdueTransfer()` is now a straight delegation to the engine-backed welding
+    /// accessor: the proposal the welding returns is passed through untouched (no local
+    /// time-shifting of `nextExecutableAfterHeight`), the bound account is forwarded, and a `nil`
+    /// answer becomes `nil` out.
+    func testRescheduleOverdueTransferReturnsWeldingProposalUntouched() async throws {
+        let welding = ZcashRustBackendWeldingMock()
+        let proposal = Self.makeSchedule(count: 3).transfers[1]
+        welding.migrationPendingTransferProposalForReturnValue = proposal
+        let migration = makeMigration(welding: welding, account: accountA)
+
+        let rescheduled = try await migration.rescheduleOverdueTransfer()
+
+        XCTAssertEqual(rescheduled, proposal)
+        XCTAssertEqual(welding.migrationPendingTransferProposalForReceivedAccount, accountA)
     }
 
-    func testRescheduleDerivationReturnsNilWhenPlanComplete() {
-        let schedule = Self.makeSchedule(count: 3)
-        XCTAssertNil(OrchardMigration.nextPendingProposal(schedule: schedule, completedTransfers: 3))
+    func testRescheduleOverdueTransferReturnsNilWhenWeldingReturnsNil() async throws {
+        let welding = ZcashRustBackendWeldingMock()
+        welding.migrationPendingTransferProposalForReturnValue = nil
+        let migration = makeMigration(welding: welding, account: accountA)
+
+        let rescheduled = try await migration.rescheduleOverdueTransfer()
+
+        XCTAssertNil(rescheduled)
     }
 
-    func testRescheduleDerivationReturnsNilForEmptyCache() {
-        XCTAssertNil(OrchardMigration.nextPendingProposal(schedule: nil, completedTransfers: 0))
-        XCTAssertNil(OrchardMigration.nextPendingProposal(schedule: Self.makeSchedule(count: 0), completedTransfers: 0))
+    func testRescheduleOverdueTransferRethrowsWhenWeldingThrows() async throws {
+        let welding = ZcashRustBackendWeldingMock()
+        welding.migrationPendingTransferProposalForThrowableError =
+            ZcashError.rustMigrationPendingTransferProposal("boom")
+        let migration = makeMigration(welding: welding, account: accountA)
+
+        do {
+            _ = try await migration.rescheduleOverdueTransfer()
+            XCTFail("Expected rescheduleOverdueTransfer to rethrow the welding error")
+        } catch ZcashError.rustMigrationPendingTransferProposal {
+            // expected
+        } catch {
+            XCTFail("Expected rustMigrationPendingTransferProposal but got \(error)")
+        }
     }
 
     // MARK: - Broadcast composition (I1 canary)
@@ -241,7 +211,6 @@ final class MigrationLogicTests: ZcashTestCase {
             defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
             broadcaster: fakeBroadcaster,
             syncGate: gate,
-            scheduleCache: makeCache(account: accountA),
             logger: logger
         )
 
@@ -274,10 +243,15 @@ final class MigrationLogicTests: ZcashTestCase {
         )
     }
 
-    private func makeCache(account: AccountUUID) -> MigrationScheduleCache {
-        MigrationScheduleCache(
-            directory: testGeneralStorageDirectory,
+    /// Builds a real `OrchardMigration` around the given welding mock, wired with a real,
+    /// temp-file-backed sync gate and a broadcaster that is never reached by the reschedule path.
+    private func makeMigration(welding: ZcashRustBackendWeldingMock, account: AccountUUID) -> OrchardMigration {
+        OrchardMigration(
+            welding: welding,
             accountUUID: account,
+            defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
+            broadcaster: FailClosedBroadcaster(),
+            syncGate: makeGate(account: account, clock: TestClock(referenceDate)),
             logger: logger
         )
     }

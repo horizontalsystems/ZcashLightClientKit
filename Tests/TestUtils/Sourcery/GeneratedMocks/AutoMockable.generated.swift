@@ -4398,6 +4398,30 @@ class ZcashRustBackendWeldingMock: ZcashRustBackendWelding {
         }
     }
 
+    // MARK: - migrationPendingTransferProposal
+
+    var migrationPendingTransferProposalForThrowableError: Error?
+    var migrationPendingTransferProposalForCallsCount = 0
+    var migrationPendingTransferProposalForCalled: Bool {
+        return migrationPendingTransferProposalForCallsCount > 0
+    }
+    var migrationPendingTransferProposalForReceivedAccount: AccountUUID?
+    var migrationPendingTransferProposalForReturnValue: MigrationTransferProposal?
+    var migrationPendingTransferProposalForClosure: ((AccountUUID) async throws -> MigrationTransferProposal?)?
+
+    func migrationPendingTransferProposal(for account: AccountUUID) async throws -> MigrationTransferProposal? {
+        if let error = migrationPendingTransferProposalForThrowableError {
+            throw error
+        }
+        migrationPendingTransferProposalForCallsCount += 1
+        migrationPendingTransferProposalForReceivedAccount = account
+        if let closure = migrationPendingTransferProposalForClosure {
+            return try await closure(account)
+        } else {
+            return migrationPendingTransferProposalForReturnValue
+        }
+    }
+
     // MARK: - migrationExtractBroadcastTx
 
     var migrationExtractBroadcastTxPcztForThrowableError: Error?

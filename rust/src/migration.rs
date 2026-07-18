@@ -333,6 +333,26 @@ pub struct FfiTransferProposal {
     pub expiry_height: i64,
 }
 
+impl FfiTransferProposal {
+    /// Marshal a single [`TransferProposal`] into its `#[repr(C)]` form, minting a fresh owned id
+    /// C string. Shared by [`FfiMigrationSchedule::from_schedule`] (as an array element) and
+    /// [`FfiTransferProposal::some`] (as a standalone boxed return).
+    fn from_proposal(t: &TransferProposal) -> anyhow::Result<FfiTransferProposal> {
+        Ok(FfiTransferProposal {
+            id: cstring_raw(t.id().as_str(), "transfer proposal id")?,
+            amount: zat_to_i64(t.amount()),
+            anchor_height: i64::from(u32::from(t.anchor_height())),
+            next_executable_after_height: i64::from(u32::from(t.next_executable_after_height())),
+            expiry_height: i64::from(u32::from(t.expiry_height())),
+        })
+    }
+
+    /// Heap-box a single proposal for a standalone `*mut FfiTransferProposal` return.
+    fn some(t: &TransferProposal) -> anyhow::Result<*mut Self> {
+        Ok(Box::into_raw(Box::new(Self::from_proposal(t)?)))
+    }
+}
+
 /// A full migration schedule presented to the user for one-time confirmation.
 #[repr(C)]
 pub struct FfiMigrationSchedule {
@@ -349,17 +369,7 @@ impl FfiMigrationSchedule {
         let transfers = schedule
             .transfers()
             .iter()
-            .map(|t| {
-                Ok(FfiTransferProposal {
-                    id: cstring_raw(t.id().as_str(), "schedule transfer id")?,
-                    amount: zat_to_i64(t.amount()),
-                    anchor_height: i64::from(u32::from(t.anchor_height())),
-                    next_executable_after_height: i64::from(u32::from(
-                        t.next_executable_after_height(),
-                    )),
-                    expiry_height: i64::from(u32::from(t.expiry_height())),
-                })
-            })
+            .map(FfiTransferProposal::from_proposal)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let (transfers, transfers_len) = ptr_from_vec(transfers);
         Ok(Box::into_raw(Box::new(FfiMigrationSchedule {
@@ -485,6 +495,22 @@ pub unsafe extern "C" fn zcashlc_free_migration_schedule(ptr: *mut FfiMigrationS
                 unsafe { zcashlc_string_free(t.id) }
             }
         });
+        drop(boxed);
+    }
+}
+
+/// Frees a standalone [`FfiTransferProposal`] (as returned by
+/// `zcashlc_migration_pending_transfer_proposal`), including its id string.
+///
+/// # Safety
+/// `ptr` must be null or point to a [`FfiTransferProposal`] handed out by this module.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zcashlc_free_migration_transfer_proposal(ptr: *mut FfiTransferProposal) {
+    if !ptr.is_null() {
+        let boxed = unsafe { Box::from_raw(ptr) };
+        if !boxed.id.is_null() {
+            unsafe { zcashlc_string_free(boxed.id) }
+        }
         drop(boxed);
     }
 }
@@ -823,6 +849,36 @@ pub unsafe extern "C" fn zcashlc_migration_next_due_transfer(
         match ctx.next_due_transfer().map_err(map_mig_err)? {
             Some(pt) => FfiPreparedTransfer::some(pt),
             None => Ok(FfiPreparedTransfer::none()),
+        }
+    });
+    unwrap_exc_or_null(res)
+}
+
+/// The next height-due scheduled transfer's full proposal (amount, anchor, timing) for an active
+/// run, or nothing when no transfer is currently due (no active run, or only the note-split prep is
+/// pending). Unlike `zcashlc_migration_next_due_transfer` (an opaque, already-signed PCZT), this
+/// exposes the same fields `zcashlc_migration_propose_transfers` originally returned, so a platform
+/// can re-arm its background window from `next_executable_after_height` without parsing the PCZT.
+///
+/// A `NULL` return with no recorded last-error means "nothing pending" (an in-band `None`, like the
+/// `-1` sentinel of `zcashlc_migration_residual_after_migration`); a `NULL` return with a recorded
+/// last-error signals a failure (see `zcashlc_last_error_message`).
+///
+/// # Safety
+/// See [`build_context`]. Free the returned pointer with
+/// [`zcashlc_free_migration_transfer_proposal`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zcashlc_migration_pending_transfer_proposal(
+    db_data: *const u8,
+    db_data_len: usize,
+    account_uuid_bytes: *const u8,
+    network_id: u32,
+) -> *mut FfiTransferProposal {
+    let res = catch_panic(|| {
+        let ctx = unsafe { build_context(db_data, db_data_len, account_uuid_bytes, network_id)? };
+        match ctx.pending_transfer_proposal().map_err(map_mig_err)? {
+            Some(proposal) => FfiTransferProposal::some(&proposal),
+            None => Ok(ptr::null_mut()),
         }
     });
     unwrap_exc_or_null(res)

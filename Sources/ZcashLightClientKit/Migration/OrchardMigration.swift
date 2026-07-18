@@ -40,10 +40,10 @@ public struct MigrationNetworkPrivacyOptions: Equatable {
 /// than borrowing the synchronizer's. One instance is bound to one account
 /// (``Config/accountUUID``).
 ///
-/// It composes four collaborators: the migration welding (the Rust engine surface), a fail-closed
-/// ``MigrationBroadcaster``, a persisted ``MigrationSyncGate`` (the 10-minute post-broadcast privacy
-/// buffer plus the overdue-transfer block), and a ``MigrationScheduleCache`` (the confirmed schedule,
-/// which the engine cannot re-derive at the pinned revision).
+/// It composes three collaborators: the migration welding (the Rust engine surface), a fail-closed
+/// ``MigrationBroadcaster``, and a persisted ``MigrationSyncGate`` (the 10-minute post-broadcast
+/// privacy buffer plus the overdue-transfer block). The engine owns all migration state, including
+/// the committed schedule; the SDK keeps no local copy of the proposal list.
 public actor OrchardMigration {
     /// The immutable configuration an ``OrchardMigration`` is built from.
     ///
@@ -77,7 +77,7 @@ public actor OrchardMigration {
         /// The main Tor directory; the dedicated migration Tor client is provisioned in its
         /// `migration_tor` subdirectory.
         public let torDirURL: URL
-        /// Directory for the SDK's general storage; the sync-gate and schedule-cache files live here.
+        /// Directory for the SDK's general storage; the per-account sync-gate file lives here.
         public let generalStorageURL: URL
         /// The default endpoint migration transfers are submitted to when
         /// ``MigrationNetworkPrivacyOptions/submissionEndpoint`` is not set.
@@ -95,7 +95,7 @@ public actor OrchardMigration {
         ///   - network: the wallet's network.
         ///   - accountUUID: the account this migration is bound to.
         ///   - torDirURL: the main Tor directory.
-        ///   - generalStorageURL: directory for the sync-gate and schedule-cache files.
+        ///   - generalStorageURL: directory for the per-account sync-gate file.
         ///   - defaultSubmissionEndpoint: default submission endpoint.
         ///   - loggingPolicy: the logging policy.
         public init(
@@ -143,11 +143,10 @@ public actor OrchardMigration {
     private let defaultSubmissionEndpoint: LightWalletEndpoint
     private let broadcaster: any MigrationBroadcasting
     private let syncGate: MigrationSyncGate
-    private let scheduleCache: MigrationScheduleCache
     private let logger: Logger
 
-    /// Creates an `OrchardMigration` from `config`, building its own Rust backend, broadcaster,
-    /// sync gate, and schedule cache.
+    /// Creates an `OrchardMigration` from `config`, building its own Rust backend, broadcaster, and
+    /// sync gate.
     public init(config: Config) {
         let logger = OrchardMigration.makeLogger(from: config.loggingPolicy)
         let welding = ZcashRustBackend(
@@ -168,11 +167,6 @@ public actor OrchardMigration {
         self.defaultSubmissionEndpoint = config.defaultSubmissionEndpoint
         self.logger = logger
         self.broadcaster = MigrationBroadcaster(torDirURL: config.torDirURL, logger: logger)
-        self.scheduleCache = MigrationScheduleCache(
-            directory: config.generalStorageURL,
-            accountUUID: accountUUID,
-            logger: logger
-        )
         self.syncGate = MigrationSyncGate(
             directory: config.generalStorageURL,
             accountUUID: accountUUID,
@@ -186,14 +180,13 @@ public actor OrchardMigration {
     }
 
     /// Injecting initializer for tests: supply the welding, broadcaster, sync gate (with its test
-    /// clock/ticker), schedule cache, and logger directly.
+    /// clock/ticker), and logger directly.
     init(
         welding: ZcashRustBackendWelding,
         accountUUID: AccountUUID,
         defaultSubmissionEndpoint: LightWalletEndpoint,
         broadcaster: any MigrationBroadcasting,
         syncGate: MigrationSyncGate,
-        scheduleCache: MigrationScheduleCache,
         logger: Logger
     ) {
         self.welding = welding
@@ -201,7 +194,6 @@ public actor OrchardMigration {
         self.defaultSubmissionEndpoint = defaultSubmissionEndpoint
         self.broadcaster = broadcaster
         self.syncGate = syncGate
-        self.scheduleCache = scheduleCache
         self.logger = logger
     }
 
@@ -273,11 +265,12 @@ public actor OrchardMigration {
         try await welding.migrationResidualAfterMigration(for: accountUUID)
     }
 
-    /// Pre-signs and persists every transfer in `schedule`, and caches the confirmed schedule so the
-    /// app can later re-read it (e.g. to reschedule) without re-deriving it from the engine.
+    /// Pre-signs and persists every transfer in `schedule` in the migration engine.
+    ///
+    /// The SDK does not retain the proposal list: hosts that need to render the committed schedule
+    /// later must persist it themselves at confirmation time.
     public func signAndStoreMigrationSchedule(_ schedule: MigrationSchedule, usk: UnifiedSpendingKey) async throws {
         try await welding.migrationSignAndStoreSchedule(schedule, usk: usk, for: accountUUID)
-        scheduleCache.store(schedule)
     }
 
     // MARK: - Background execution
@@ -345,55 +338,42 @@ public actor OrchardMigration {
         try await welding.migrationHasInvalidTransfers(for: accountUUID)
     }
 
-    /// The next pending transfer proposal for an overdue migration, or `nil` when there is none.
+    /// The migration engine's next height-due pending transfer proposal, or `nil` when nothing is
+    /// pending.
     ///
-    /// Local-only, with no engine mutation (Android parity): the next pending proposal is derived
-    /// from the cached schedule at `progress.completedTransfers`. The app re-arms its background
-    /// execution window from the returned proposal's `nextExecutableAfterHeight`. iOS derives this
-    /// from the cache because the engine has no pending-proposal query at the pinned revision.
-    /// Non-throwing: any engine or cache failure yields `nil`.
-    public func rescheduleOverdueTransfer() async -> MigrationTransferProposal? {
-        guard let schedule = scheduleCache.load() else {
-            return nil
-        }
-        let progress = (try? await welding.migrationProgress(for: accountUUID)).flatMap { $0 }
-        guard let progress else {
-            return nil
-        }
-        return OrchardMigration.nextPendingProposal(schedule: schedule, completedTransfers: progress.completedTransfers)
+    /// A straight delegation to the engine-backed accessor: it returns the engine's stored proposal
+    /// untouched — deliberately with **no** local time-shifting of `nextExecutableAfterHeight` (the
+    /// Android implementation clamps it to `now + interval`, which the SDK does not port). The host
+    /// re-arms its own background execution window from the returned proposal's heights; the local
+    /// decision not to broadcast before that window *is* the reschedule. `nil` means there is nothing
+    /// to re-arm (no active run, the plan is complete, or only the note-split prep is pending).
+    /// - Throws: `rustMigrationPendingTransferProposal` if the engine returns an error.
+    public func rescheduleOverdueTransfer() async throws -> MigrationTransferProposal? {
+        try await welding.migrationPendingTransferProposal(for: accountUUID)
     }
 
     // MARK: - Invalidity recovery
 
-    /// Re-evaluates the remaining spendable Orchard balance and returns a fresh schedule, invalidating
-    /// the cached one first.
+    /// Re-evaluates the remaining spendable Orchard balance and returns a fresh schedule.
     ///
-    /// The old plan is no longer valid, so the cache is cleared at the start; the follow-up
-    /// ``signAndStoreMigrationSchedule(_:usk:)`` (or PCZT store) re-populates it with the new plan.
+    /// The old plan is no longer valid; the engine discards it and derives a new one, which the
+    /// follow-up ``signAndStoreMigrationSchedule(_:usk:)`` (or PCZT store) then signs and persists.
     /// `includeResidual` should match the choice made when the schedule being restarted was first
     /// proposed.
     public func restartCurrentMigrationStep(includeResidual: Bool = false) async throws -> MigrationSchedule {
-        scheduleCache.clear()
-        return try await welding.migrationRestartStep(includeResidual: includeResidual, for: accountUUID)
+        try await welding.migrationRestartStep(includeResidual: includeResidual, for: accountUUID)
     }
 
     /// Re-proposes at a fresh anchor and re-signs the active run's scheduled transfers; returns the
     /// number refreshed.
     ///
     /// Unlike ``restartCurrentMigrationStep(includeResidual:)``, this re-signs the *same* logical plan
-    /// (only the anchor moves) and returns a count rather than a schedule, so the cache is left
-    /// untouched. As a result the cached proposals' heights may be stale until the next
-    /// ``signAndStoreMigrationSchedule(_:usk:)`` overwrites them; callers relying on precise cached
-    /// heights should re-propose and re-sign. `includeResidual` should match the schedule's original
-    /// choice.
+    /// (only the anchor moves) and returns a count rather than a schedule. The transfer ids are
+    /// unchanged but their anchors have moved, so a host that persisted the committed schedule for
+    /// display should re-fetch the current heights (e.g. via ``rescheduleOverdueTransfer()``) rather
+    /// than trust its stored copy. `includeResidual` should match the schedule's original choice.
     public func refreshStaleTransfers(usk: UnifiedSpendingKey, includeResidual: Bool = false) async throws -> UInt32 {
         try await welding.migrationRefreshStaleTransfers(usk: usk, includeResidual: includeResidual, for: accountUUID)
-    }
-
-    /// The cached confirmed schedule, or `nil` when none is cached (or the cache is corrupt).
-    /// Non-throwing.
-    public func storedSchedule() async -> MigrationSchedule? {
-        scheduleCache.load()
     }
 
     // MARK: - External signing (PCZT)
@@ -413,23 +393,13 @@ public actor OrchardMigration {
         try await welding.migrationCreateUnsignedTransferPczts(for: schedule, for: accountUUID)
     }
 
-    /// Accepts the full set of externally signed transfer PCZTs (all-or-nothing) and, on success,
-    /// caches the committed schedule so it can later be re-read without re-deriving it.
-    public func storeSignedSchedulePCZTs(_ signed: [MigrationSignedTransferPczt], schedule: MigrationSchedule) async throws {
+    /// Accepts the full set of externally signed transfer PCZTs (all-or-nothing), persisting them in
+    /// the migration engine.
+    ///
+    /// The SDK does not retain the proposal list: hosts that need to render the committed schedule
+    /// later must persist it themselves at confirmation time.
+    public func storeSignedSchedulePCZTs(_ signed: [MigrationSignedTransferPczt]) async throws {
         try await welding.migrationStoreSignedSchedulePczts(signed, for: accountUUID)
-        scheduleCache.store(schedule)
-    }
-
-    // MARK: - Pure helpers
-
-    /// Derives the next pending transfer proposal from a (possibly absent) cached schedule and the
-    /// number of transfers already completed: `schedule.transfers[completedTransfers]` when in range,
-    /// otherwise `nil` (plan complete, or nothing cached). Pure, so it is unit-tested directly.
-    static func nextPendingProposal(schedule: MigrationSchedule?, completedTransfers: Int) -> MigrationTransferProposal? {
-        guard let schedule, completedTransfers >= 0, completedTransfers < schedule.transfers.count else {
-            return nil
-        }
-        return schedule.transfers[completedTransfers]
     }
 
     // MARK: - Private

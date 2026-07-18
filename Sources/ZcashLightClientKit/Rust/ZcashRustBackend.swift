@@ -1683,6 +1683,32 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
     }
 
     @DBActor
+    func migrationPendingTransferProposal(for account: AccountUUID) async throws -> MigrationTransferProposal? {
+        let proposalPtr = zcashlc_migration_pending_transfer_proposal(
+            dbData.0,
+            dbData.1,
+            account.id,
+            networkType.networkId
+        )
+
+        // A NULL pointer overloads "legitimately nothing pending" and "error"; check last-error to
+        // disambiguate (the pointer analog of `migrationResidualAfterMigration`'s `-1` sentinel).
+        guard let proposalPtr else {
+            if zcashlc_last_error_length() > 0 {
+                throw ZcashError.rustMigrationPendingTransferProposal(
+                    lastErrorMessage(fallback: "`migrationPendingTransferProposal` failed with unknown error")
+                )
+            }
+
+            return nil
+        }
+
+        defer { zcashlc_free_migration_transfer_proposal(proposalPtr) }
+
+        return proposalPtr.pointee.unsafeToMigrationTransferProposal()
+    }
+
+    @DBActor
     func migrationExtractBroadcastTx(pczt: Data, for account: AccountUUID) async throws -> Data {
         let pcztBytes = pczt.bytes
 

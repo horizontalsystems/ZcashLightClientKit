@@ -8,7 +8,7 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Pool-migration (Orchard→Ironwood) FFI surface over the `zcash_pool_migration`
-  crate: 22 entry points plus their `#[repr(C)]` return types and
+  crate: 23 entry points plus their `#[repr(C)]` return types and
   `zcashlc_free_migration_*` destructors. Each call builds a `MigrationContext`
   from the wallet-db path, 16-byte account uuid, and network id, and reports
   failures through the thread-local last-error channel (`NULL` / `false` / `-1`
@@ -16,7 +16,8 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - State: `zcashlc_migration_state`, `zcashlc_migration_progress`,
     `zcashlc_migration_is_note_split_needed`,
     `zcashlc_migration_has_overdue_transfers`,
-    `zcashlc_migration_has_invalid_transfers`.
+    `zcashlc_migration_has_invalid_transfers`,
+    `zcashlc_migration_pending_transfer_proposal`.
   - Note split: `zcashlc_migration_prepare_note_split`,
     `zcashlc_migration_sign_note_split`.
   - Proposal/commit: `zcashlc_migration_residual_after_migration`,

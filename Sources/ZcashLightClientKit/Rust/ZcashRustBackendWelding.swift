@@ -474,6 +474,14 @@ protocol ZcashRustBackendWelding {
     /// - Throws: `rustMigrationNextDueTransfer` if the rust layer returns an error.
     func migrationNextDueTransfer(for account: AccountUUID) async throws -> PreparedMigrationTransfer?
 
+    /// The next height-due scheduled transfer's full proposal (amount, anchor, timing) for the
+    /// active run, or `nil` when nothing is currently pending (no active run, or only the note-split
+    /// prep is pending). The proposal-level counterpart of `migrationNextDueTransfer`: it exposes the
+    /// heights (notably `nextExecutableAfterHeight`) so a host can re-arm its own background window
+    /// without parsing the signed PCZT.
+    /// - Throws: `rustMigrationPendingTransferProposal` if the rust layer returns an error.
+    func migrationPendingTransferProposal(for account: AccountUUID) async throws -> MigrationTransferProposal?
+
     /// Extracts the broadcast-ready consensus transaction bytes from a signed PCZT (the
     /// `PreparedMigrationTransfer.pczt` returned by `migrationNextDueTransfer` or
     /// `migrationSignNoteSplit`).
