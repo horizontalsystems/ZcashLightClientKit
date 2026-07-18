@@ -11,6 +11,8 @@ enum MigrationBroadcastOutcome: Equatable {
     /// The submit RPC completed and the server accepted the transaction (`errorCode == 0`).
     case submitted
     /// The submit RPC completed but the server rejected the transaction (`errorCode != 0`).
+    /// `errorCode` is the zcashd `sendrawtransaction` code lightwalletd forwards; the mapping uses
+    /// it (with the message) to tell duplicate re-submissions from real rejections.
     case rejected(errorCode: Int32, message: String)
     /// A transport-level error was thrown *after* the connection was established (a mid-submit
     /// stream failure), as opposed to a failure to connect at all.
@@ -78,22 +80,50 @@ actor MigrationBroadcaster: MigrationBroadcasting {
         options.submissionEndpoint ?? defaultEndpoint
     }
 
+    /// The zcashd `sendrawtransaction` RPC error code for a transaction the node already knows
+    /// (`RPC_VERIFY_ALREADY_IN_CHAIN` / `RPC_TRANSACTION_ALREADY_IN_CHAIN`, "transaction already in
+    /// block chain"). lightwalletd forwards zcashd's submit error codes verbatim, so this code on a
+    /// rejection identifies a duplicate re-submission: the transaction landed on a previous attempt.
+    static let duplicateSubmissionErrorCode: Int32 = -27
+
+    /// Lowercased message fragments that identify a duplicate re-submission when the server does not
+    /// use ``duplicateSubmissionErrorCode``: zcashd's "already in block chain" wording (with and
+    /// without the space) and the mempool-acceptance duplicate reject reasons
+    /// (`txn-already-in-mempool` / `txn-already-known`, plus the spelled-out mempool variant).
+    static let duplicateSubmissionMessageFragments = [
+        "already in block chain",
+        "already in blockchain",
+        "txn-already-in-mempool",
+        "already in mempool",
+        "txn-already-known"
+    ]
+
     /// Maps a raw broadcast outcome to the public ``MigrationTransferResult``. Pure, so it is
     /// exhaustively table-testable.
     ///
-    /// A server rejection is classified by inspecting its message: an expiry-related message maps to
-    /// ``MigrationTransferResult/expired``, and anything else to ``MigrationTransferResult/invalidNote``.
-    /// This InvalidNote/Expired split is best-effort (the lightwalletd rejection reasons do not
-    /// cleanly distinguish the two); it mirrors the Android SDK's known ambiguity and is kept for
-    /// parity.
+    /// A server rejection is classified in order:
+    /// 1. **Duplicate re-submission** — the rejection carries ``duplicateSubmissionErrorCode`` or a
+    ///    ``duplicateSubmissionMessageFragments`` match (case-insensitive). The transaction already
+    ///    landed on a previous attempt (e.g. a submit whose response was lost to a transport error
+    ///    and was retried), so this maps to ``MigrationTransferResult/success(txId:)`` with the
+    ///    prepared transfer's txid: the engine records the transfer as delivered and the privacy
+    ///    gate marks, instead of parking the run on a bogus failure.
+    /// 2. **Expiry** — an expiry-related message maps to ``MigrationTransferResult/expired``.
+    /// 3. Anything else maps to ``MigrationTransferResult/invalidNote``. This InvalidNote/Expired
+    ///    split is best-effort (the lightwalletd rejection reasons do not cleanly distinguish the
+    ///    two); it mirrors the Android SDK's known ambiguity and is kept for parity.
     static func map(outcome: MigrationBroadcastOutcome, successTxId: String) -> MigrationTransferResult {
         switch outcome {
         case .submitted:
             return MigrationTransferResult.success(txId: successTxId)
         case .transportError:
             return MigrationTransferResult.networkError(retryable: true)
-        case .rejected(_, let message):
+        case .rejected(let errorCode, let message):
             let lowered = message.lowercased()
+            if errorCode == Self.duplicateSubmissionErrorCode
+                || Self.duplicateSubmissionMessageFragments.contains(where: { lowered.contains($0) }) {
+                return MigrationTransferResult.success(txId: successTxId)
+            }
             if lowered.contains("expired") || lowered.contains("tx-expiring-soon") {
                 return MigrationTransferResult.expired
             }

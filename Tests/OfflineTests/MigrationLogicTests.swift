@@ -136,6 +136,75 @@ final class MigrationLogicTests: ZcashTestCase {
         )
     }
 
+    // MARK: - Result mapping table: duplicate re-submissions
+
+    /// A rejection carrying zcashd's "already known" RPC code means the transaction landed on a
+    /// previous attempt: it must map to success (with the prepared transfer's txid), not to a dead-end
+    /// `invalidNote`, regardless of the message text.
+    func testMapDuplicateRejectionByErrorCodeIsSuccessWithTxId() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(
+                outcome: .rejected(errorCode: -27, message: "transaction verification failed"),
+                successTxId: "feedface"
+            ),
+            MigrationTransferResult.success(txId: "feedface")
+        )
+    }
+
+    /// Every known duplicate-rejection message variant maps to success, independently of the error
+    /// code (here a non-duplicate code, so only the message can classify).
+    func testMapDuplicateRejectionByEachKnownMessageIsSuccessWithTxId() {
+        let duplicateMessages = [
+            "transaction already in block chain",
+            "already in blockchain",
+            "18: txn-already-in-mempool",
+            "transaction is already in mempool",
+            "257: txn-already-known"
+        ]
+
+        for message in duplicateMessages {
+            XCTAssertEqual(
+                MigrationBroadcaster.map(outcome: .rejected(errorCode: -26, message: message), successTxId: "aabbccdd"),
+                MigrationTransferResult.success(txId: "aabbccdd"),
+                "expected duplicate message \"\(message)\" to map to success"
+            )
+        }
+    }
+
+    func testMapDuplicateRejectionMessageMatchIsCaseInsensitive() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(
+                outcome: .rejected(errorCode: -26, message: "Transaction ALREADY In Block Chain"),
+                successTxId: "aabbccdd"
+            ),
+            MigrationTransferResult.success(txId: "aabbccdd")
+        )
+    }
+
+    /// The duplicate check runs before the expiry sniffing: the "already known" RPC code identifies
+    /// a duplicate even when the message alone would read as an expiry.
+    func testMapDuplicateDetectionWinsOverExpirySniffing() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(
+                outcome: .rejected(errorCode: -27, message: "transaction has expired"),
+                successTxId: "aabbccdd"
+            ),
+            MigrationTransferResult.success(txId: "aabbccdd")
+        )
+    }
+
+    /// Fragment specificity: a message merely containing "already" (an already-spent input) is not a
+    /// duplicate re-submission and stays on the invalidNote path.
+    func testMapNonDuplicateRejectionMentioningAlreadyStaysInvalidNote() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(
+                outcome: .rejected(errorCode: -25, message: "input already spent"),
+                successTxId: "unused"
+            ),
+            MigrationTransferResult.invalidNote
+        )
+    }
+
     // MARK: - Reschedule delegation
 
     /// `rescheduleOverdueTransfer()` is now a straight delegation to the engine-backed welding
