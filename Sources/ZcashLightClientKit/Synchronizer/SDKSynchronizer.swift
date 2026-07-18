@@ -116,8 +116,17 @@ public class SDKSynchronizer: Synchronizer {
         self.sdkFlags = initializer.container.resolve(SDKFlags.self)
         self.submitPlanStore = initializer.container.resolve(SubmitPlanStoring.self)
 
-        initializer.container.register(type: OrchardMigrationHost.self, isSingleton: true) { _ in
-            OrchardMigrationHost(initializer: initializer)
+        // `[weak initializer]` breaks the initializer -> container -> closure -> initializer cycle
+        // (`initializer` owns `container`, and `container` would otherwise hold this closure -- and
+        // therefore `initializer` -- for its own lifetime). The `nil` branch is unreachable: this
+        // closure only ever runs synchronously from `resolve`, on the next line, while `initializer`
+        // is still alive; by the time anything could resolve this singleton again, `resolve` has
+        // already cached the instance and will not invoke the factory a second time.
+        initializer.container.register(type: OrchardMigrationHost.self, isSingleton: true) { [weak initializer] _ in
+            guard let initializer else {
+                preconditionFailure("OrchardMigrationHost resolved after its Initializer was released")
+            }
+            return OrchardMigrationHost(initializer: initializer)
         }
         self.migrationHost = initializer.container.resolve(OrchardMigrationHost.self)
 

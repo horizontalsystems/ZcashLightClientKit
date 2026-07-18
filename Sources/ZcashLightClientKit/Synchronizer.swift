@@ -612,7 +612,9 @@ public protocol Synchronizer: AnyObject {
     ///   endpoint per attempt, and no txid polling — confirmation comes from scanning. Calls for
     ///   different accounts are unserialized and safe to run concurrently; calls for the *same*
     ///   account are single-flight (a concurrent call waits for the in-flight one rather than
-    ///   re-broadcasting).
+    ///   re-broadcasting). The sync-state check above is advisory, point-in-time enforcement, not a
+    ///   hard mutual-exclusion lock: a sync started concurrently with an in-flight broadcast is not
+    ///   torn down, so hosts should still sequence sync and migration-broadcast sessions themselves.
     func submitNoteSplit(
         accountUUID: AccountUUID,
         proposal: NoteSplitProposal,
@@ -672,7 +674,9 @@ public protocol Synchronizer: AnyObject {
     ///   endpoint per attempt, and no txid polling — confirmation comes from scanning. Calls for
     ///   different accounts are unserialized and safe to run concurrently; calls for the *same*
     ///   account are single-flight (a concurrent call waits for the in-flight one rather than
-    ///   re-broadcasting).
+    ///   re-broadcasting). The sync-state check above is advisory, point-in-time enforcement, not a
+    ///   hard mutual-exclusion lock: a sync started concurrently with an in-flight broadcast is not
+    ///   torn down, so hosts should still sequence sync and migration-broadcast sessions themselves.
     func executeNextPendingMigrationTransfer(accountUUID: AccountUUID, options: MigrationNetworkPrivacyOptions) async throws -> MigrationTransferResult?
 
     /// Whether ordinary wallet sync should currently be paused because a migration privacy gate is

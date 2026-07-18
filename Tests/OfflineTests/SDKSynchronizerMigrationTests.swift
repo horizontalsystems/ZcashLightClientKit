@@ -311,6 +311,88 @@ final class SDKSynchronizerMigrationTests: ZcashTestCase {
         XCTAssertEqual(recorder.callCount, 1, "the host must be consulted when the synchronizer is not syncing")
     }
 
+    // MARK: - Resource lifecycle: migration-host registration must not retain the Initializer
+
+    /// Regression test: `SDKSynchronizer.init` registers a factory closure for `OrchardMigrationHost`
+    /// on `initializer.container`. If that closure captures `initializer` with no capture list, the
+    /// result is a cycle -- `initializer` owns `container` (`Initializer.container: DIContainer`),
+    /// `container` stores the closure, and the closure captures `initializer` right back
+    /// (`initializer -> container -> closure -> initializer`). Once that happens, `initializer` (and
+    /// everything it owns: the container, the resolved `OrchardMigrationHost`, every per-account actor)
+    /// outlives the synchronizer that built it for as long as the container itself stays reachable --
+    /// e.g. this test's `mockContainer`, which `ZcashTestCase` keeps alive for the whole test method,
+    /// well past this test's own local scope.
+    ///
+    /// Deliberately does NOT go through `makeSynchronizer(migrationHost:)`/`makeHost(welding:)` like
+    /// every other test in this file: pre-mocking `OrchardMigrationHost` would mean `SDKSynchronizer.init`
+    /// resolves the *mock* dependency, and `DIContainer.resolve`'s singleton-cache write-back
+    /// (`dependencies[key] = Dependency(factory: dependency.factory, ...)`) always writes into the
+    /// non-mock `dependencies` dictionary, even when what it just resolved came from `mockedDependencies`
+    /// -- so a pre-registered mock overwrites (and thereby immediately releases) the real,
+    /// initializer-capturing closure before it is ever invoked, which would hide this exact bug. Letting
+    /// `SDKSynchronizer.init` register and resolve the real `OrchardMigrationHost(initializer:)` is what
+    /// exercises the production code path the bug lives in.
+    ///
+    /// Also deliberately does NOT go through `SDKSynchronizer.init(initializer:)` (the public convenience
+    /// initializer): that convenience initializer builds its `CompactBlockProcessor` with
+    /// `walletBirthdayProvider: { initializer.walletBirthday }`, an unrelated, pre-existing closure (predates
+    /// this migration work) that captures `initializer` and ends up retained by the container too, via
+    /// `Dependencies.setupCompactBlockProcessor`'s `UTXOFetcher` registration
+    /// (`UTXOFetcherConfig(walletBirthdayProvider: config.walletBirthdayProvider)`). That is a second,
+    /// independent container/`Initializer` cycle -- out of scope here (not part of the migration-host
+    /// registration this test targets) -- that would otherwise keep `initializer` alive regardless of
+    /// this fix and make the test unable to isolate the one cycle it exists to catch. Calling the
+    /// designated initializer directly, with a `walletBirthdayProvider` that returns a constant instead of
+    /// capturing `initializer`, sidesteps that unrelated cycle without touching any production code.
+    func testMigrationHostRegistrationDoesNotLeakTheInitializer() throws {
+        weak var weakInitializer: Initializer?
+        weak var weakSynchronizer: SDKSynchronizer?
+
+        func buildAndReleaseSynchronizer() throws {
+            let initializer = Initializer(
+                container: mockContainer,
+                cacheDbURL: nil,
+                fsBlockDbRoot: testTempDirectory,
+                generalStorageURL: testGeneralStorageDirectory,
+                dataDbURL: try __dataDbURL(),
+                torDirURL: try __torDirURL(),
+                endpoint: LightWalletEndpointBuilder.default,
+                network: ZcashNetworkBuilder.network(for: .testnet),
+                spendParamsURL: try __spendParamsURL(),
+                outputParamsURL: try __outputParamsURL(),
+                saplingParamsSourceURL: SaplingParamsSourceURL.tests,
+                isTorEnabled: false,
+                isExchangeRateEnabled: false
+            )
+            let blockProcessor = CompactBlockProcessor(
+                initializer: initializer,
+                walletBirthdayProvider: { 0 }
+            )
+            let synchronizer = SDKSynchronizer(
+                status: .unprepared,
+                initializer: initializer,
+                transactionEncoder: WalletTransactionEncoder(initializer: initializer),
+                transactionRepository: initializer.transactionRepository,
+                blockProcessor: blockProcessor,
+                syncSessionTicker: .live
+            )
+
+            weakInitializer = initializer
+            weakSynchronizer = synchronizer
+        }
+
+        try buildAndReleaseSynchronizer()
+
+        XCTAssertNil(weakSynchronizer, "SDKSynchronizer should deallocate once every strong reference to it goes out of scope")
+        XCTAssertNil(
+            weakInitializer,
+            """
+            Initializer should deallocate once its owning SDKSynchronizer is gone -- a non-nil value means the \
+            OrchardMigrationHost registration closure is still retaining it (initializer -> container -> closure -> initializer)
+            """
+        )
+    }
+
     // MARK: - Helpers
 
     /// Builds an `SDKSynchronizer` whose one `OrchardMigrationHost` is `migrationHost`, substituted
