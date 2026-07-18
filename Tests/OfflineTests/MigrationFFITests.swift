@@ -334,6 +334,66 @@ final class MigrationFFITests: XCTestCase {
         XCTAssertNil(rescheduled)
     }
 
+    // MARK: - Custom network registration
+
+    /// `OrchardMigration.init(config:)` builds its own `ZcashRustBackend` rather than sharing the
+    /// synchronizer's, so it -- like `Initializer.setup` -- must register a custom network's
+    /// activation heights with the Rust core itself; nothing else does it on this path. Pre-fix,
+    /// every migration FFI call on a `.regtest`/custom network id (2) throws "custom network (id 2)
+    /// used before it was configured" (see `rust/src/lib.rs`'s `parse_network`), which
+    /// `migrationState()` surfaces as `rustMigrationState`, and which `isSyncBlocked()`/the gate's
+    /// `overdueProvider` silently swallow via `try?` instead (finding 5's "migration dead on
+    /// .custom/.regtest").
+    ///
+    /// `NetworkActivationHeights` here intentionally matches
+    /// `RegtestActivationHeightsTests.testRegtestConsensusBranchIdReflectsCustomActivationHeights`'s
+    /// values exactly: `zcashlc_set_custom_network` is process-global, `swift test` runs the whole
+    /// `OfflineTests` bundle in one process, and a conflicting re-registration is a host
+    /// configuration bug this code path asserts on (`assertionFailure`, live in a debug/test build).
+    /// Identical values make both tests' registrations idempotent regardless of run order.
+    ///
+    /// No `initDataDb`/`createAccount` fixture is needed: verified directly against
+    /// `rust/src/migration.rs`'s own `migration_state_on_fresh_db_is_not_started` unit test,
+    /// `MigrationContext::new` creates the migration engine's own tables on first touch and reports
+    /// `NotStarted` for an account with no recorded run, independent of the wallet-level schema.
+    func testOrchardMigrationRegistersCustomActivationHeightsOnInit() async throws {
+        let activationHeights = NetworkActivationHeights(
+            overwinter: 1,
+            sapling: 1,
+            blossom: 1,
+            heartwood: 1,
+            canopy: 1,
+            nu5: 100,
+            nu6: 200
+        )
+        let network = ZcashNetworkBuilder.regtest(activationHeights: activationHeights)
+
+        let storageDirectory = try makeUniqueStorageDirectory()
+        defer { try? FileManager.default.removeItem(at: storageDirectory) }
+
+        let migration = OrchardMigration(
+            config: OrchardMigration.Config(
+                dataDbURL: storageDirectory.appendingPathComponent("data.db"),
+                fsBlockDbRoot: storageDirectory.appendingPathComponent("fs_cache", isDirectory: true),
+                spendParamsURL: storageDirectory.appendingPathComponent("sapling-spend.params"),
+                outputParamsURL: storageDirectory.appendingPathComponent("sapling-output.params"),
+                network: network,
+                accountUUID: AccountUUID(id: [UInt8](repeating: 9, count: 16)),
+                torDirURL: storageDirectory.appendingPathComponent("tor", isDirectory: true),
+                generalStorageURL: storageDirectory,
+                defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
+                loggingPolicy: .noLogging
+            )
+        )
+
+        do {
+            let state = try await migration.migrationState()
+            XCTAssertEqual(state, MigrationState.notStarted)
+        } catch {
+            XCTFail("Expected migrationState() to succeed once the custom network is registered by init(config:); got \(error)")
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeUniqueStorageDirectory() throws -> URL {

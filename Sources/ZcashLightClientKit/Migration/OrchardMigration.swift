@@ -155,7 +155,30 @@ public actor OrchardMigration {
 
     /// Creates an `OrchardMigration` from `config`, building its own Rust backend, broadcaster, and
     /// sync gate.
+    ///
+    /// - Note: When `config.network` is a custom network (``ZcashNetwork/customActivationHeights``
+    ///   non-`nil`), this registers it with the Rust core exactly as `Initializer.setup` does, before
+    ///   building the backend: `OrchardMigration` deliberately does not share the synchronizer's
+    ///   backend (see the type doc), so it cannot rely on an `Initializer` having already registered
+    ///   it -- an app may construct this before any `Initializer` exists at all. Process-global (see
+    ///   `MIGRATING.md`); a conflicting re-registration is a host configuration bug (`assertionFailure`).
     public init(config: Config) {
+        if let activationHeights = config.network.customActivationHeights {
+            let cleanRegistration = ZcashRustBackend.setCustomNetwork(
+                base: config.network.customNetworkBase ?? config.network.networkType,
+                activationHeights
+            )
+            if !cleanRegistration {
+                // A different custom network was already registered in this process. The new values
+                // are applied (last writer wins), but per-instance state of any earlier registrant
+                // (e.g. its checkpoint source) no longer matches the process-global parameters -- a
+                // host configuration bug worth failing fast on during development.
+                assertionFailure(
+                    "Conflicting custom-network registration: a different custom network was already registered in this process."
+                )
+            }
+        }
+
         let logger = OrchardMigration.makeLogger(from: config.loggingPolicy)
         let welding = ZcashRustBackend(
             dbData: config.dataDbURL,
