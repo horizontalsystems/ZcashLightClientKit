@@ -281,6 +281,21 @@ final class MigrationFFITests: XCTestCase {
         XCTAssertEqual(before, after)
     }
 
+    /// Complements the hygiene test above: that one covers a predecessor that itself throws (and so
+    /// consumes/clears the FFI's last-error via `lastErrorMessage` on its own throw path). This one
+    /// covers a predecessor that sets a last-error and returns *without ever throwing* --
+    /// `ironwoodActivationHeight` mapping the FFI's `-1` sentinel to `nil` for a network id outside
+    /// `{testnet, mainnet}` (`.regtest`) leaves that error unconsumed in the (thread-local) FFI error
+    /// channel, pre-fix. A bool-sentinel migration call on a healthy, freshly initialized db must not
+    /// misfire on it merely because it happens to run on the same thread afterward.
+    func testABoolSentinelMigrationCallIsUnaffectedByAPrecedingUnconsumedIronwoodActivationHeightError() async throws {
+        let staleProducerResult = ZcashRustBackend.ironwoodActivationHeight(networkType: .regtest)
+        XCTAssertNil(staleProducerResult, "regtest has no fixed NU6.3 height; `-1` must still map to nil")
+
+        let hasOverdue = try await rustBackend.migrationHasOverdueTransfers(for: account)
+        XCTAssertFalse(hasOverdue)
+    }
+
     // MARK: - Actor integration over real FFI (nil paths)
 
     /// Constructs a real `OrchardMigration` via the injecting initializer, wired to the SAME

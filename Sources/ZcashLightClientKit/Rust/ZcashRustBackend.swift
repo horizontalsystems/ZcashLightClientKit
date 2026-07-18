@@ -1431,6 +1431,12 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
 
     @DBActor
     func migrationIsNoteSplitNeeded(for account: AccountUUID) async throws -> Bool {
+        // Clear any stale, unconsumed last-error left by an earlier producer before reading this
+        // ambiguous-bool sentinel: thread-local `LAST_ERROR` is never cleared on success, only when
+        // read via `lastErrorMessage`, so a leftover error here would misfire the check below on
+        // this call's own legitimate `false`.
+        zcashlc_clear_last_error()
+
         let needed = zcashlc_migration_is_note_split_needed(
             dbData.0,
             dbData.1,
@@ -1451,6 +1457,10 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
 
     @DBActor
     func migrationHasOverdueTransfers(for account: AccountUUID) async throws -> Bool {
+        // Clear any stale, unconsumed last-error before this sentinel read (see
+        // `migrationIsNoteSplitNeeded` above).
+        zcashlc_clear_last_error()
+
         let hasOverdue = zcashlc_migration_has_overdue_transfers(
             dbData.0,
             dbData.1,
@@ -1470,6 +1480,10 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
 
     @DBActor
     func migrationHasInvalidTransfers(for account: AccountUUID) async throws -> Bool {
+        // Clear any stale, unconsumed last-error before this sentinel read (see
+        // `migrationIsNoteSplitNeeded` above).
+        zcashlc_clear_last_error()
+
         let hasInvalid = zcashlc_migration_has_invalid_transfers(
             dbData.0,
             dbData.1,
@@ -1544,6 +1558,10 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
 
     @DBActor
     func migrationResidualAfterMigration(for account: AccountUUID) async throws -> Zatoshi? {
+        // Clear any stale, unconsumed last-error before this sentinel read (see
+        // `migrationIsNoteSplitNeeded` above).
+        zcashlc_clear_last_error()
+
         let residual = zcashlc_migration_residual_after_migration(
             dbData.0,
             dbData.1,
@@ -1684,6 +1702,11 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
 
     @DBActor
     func migrationPendingTransferProposal(for account: AccountUUID) async throws -> MigrationTransferProposal? {
+        // Clear any stale, unconsumed last-error before this sentinel read (see
+        // `migrationIsNoteSplitNeeded` above). Added alongside the pointer-sentinel accessor itself,
+        // which follows the same ambiguous-sentinel pattern as the five bool/`-1` wrappers.
+        zcashlc_clear_last_error()
+
         let proposalPtr = zcashlc_migration_pending_transfer_proposal(
             dbData.0,
             dbData.1,
@@ -1782,6 +1805,10 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
 
     @DBActor
     func migrationIsSyncRequired(for account: AccountUUID) async throws -> Bool {
+        // Clear any stale, unconsumed last-error before this sentinel read (see
+        // `migrationIsNoteSplitNeeded` above).
+        zcashlc_clear_last_error()
+
         let syncRequired = zcashlc_migration_is_sync_required(
             dbData.0,
             dbData.1,
@@ -2012,11 +2039,19 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
     /// - Note: The underlying FFI also returns `-1` (indistinguishable from "unset") for a network
     ///   id outside `{testnet, mainnet}` (e.g. `.regtest`), and sets `zcashlc_last_error_message`
     ///   in that case. Unlike the instance methods above, this wrapper does not disambiguate the
-    ///   two and always maps `-1` to `nil` — callers are expected to pass `.testnet`/`.mainnet`.
+    ///   two and always maps `-1` to `nil` — callers are expected to pass `.testnet`/`.mainnet`. It
+    ///   does, however, consume/clear that last-error before returning: thread-local `LAST_ERROR` is
+    ///   never cleared on its own, so leaving it set here would let it misfire an unrelated,
+    ///   legitimately-`false`/`-1` sentinel read made later on the same thread.
     static func ironwoodActivationHeight(networkType: NetworkType) -> BlockHeight? {
         let height = zcashlc_ironwood_activation_height(networkType.networkId)
 
-        guard height >= 0 else { return nil }
+        guard height >= 0 else {
+            // Consume/clear whatever last-error this call may have set (e.g. an unsupported network
+            // id) so it cannot leak into a later, unrelated sentinel read on this thread.
+            zcashlc_clear_last_error()
+            return nil
+        }
 
         return BlockHeight(height)
     }
