@@ -120,6 +120,23 @@ final class MigrationLogicTests: ZcashTestCase {
         XCTAssertTrue(secondLaunchGate.currentlyBlocked(hasOverdue: false))
     }
 
+    // MARK: - Storage provisioning (backup exclusion)
+
+    /// Finding 15: the gate's storage directory must be excluded from backup, mirroring
+    /// `SubmitPlanStore.connection()`'s handling of the same general-storage directory (schedule
+    /// timing/heights must never leave the device via an iCloud/iTunes backup). The directory is
+    /// created fresh (but NOT yet excluded) by `ZcashTestCase.setUp()`, so this also exercises the
+    /// "directory already exists" re-provisioning path, not just first creation.
+    func testGateInitExcludesItsStorageDirectoryFromBackup() throws {
+        let resourceValuesBefore = try testGeneralStorageDirectory.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertNotEqual(resourceValuesBefore.isExcludedFromBackup, true, "precondition: not yet excluded")
+
+        _ = makeGate(account: accountA, clock: TestClock(referenceDate))
+
+        let resourceValuesAfter = try testGeneralStorageDirectory.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(resourceValuesAfter.isExcludedFromBackup, true)
+    }
+
     // MARK: - Ticker gated on subscribers
 
     /// Finding 14: the ticker must do zero periodic work with no subscriber attached, start

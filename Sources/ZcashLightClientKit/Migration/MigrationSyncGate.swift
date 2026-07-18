@@ -75,7 +75,9 @@ final class MigrationSyncGate: @unchecked Sendable {
     /// Creates a gate rooted at `directory`, scoped to `accountUUID` by file name.
     ///
     /// - Parameters:
-    ///   - directory: the general-storage directory the gate file lives in; created if missing.
+    ///   - directory: the general-storage directory the gate file lives in; provisioned via
+    ///     ``BackupExcludedStorage`` (created if missing, and excluded from backup either way --
+    ///     schedule timing must never leave the device via an iCloud/iTunes backup).
     ///   - accountUUID: the account this gate governs; encoded into the file name.
     ///   - bufferDuration: how long the privacy buffer keeps sync blocked after each broadcast.
     ///   - tickInterval: how often the reactive stream re-evaluates (time passing alone can flip the
@@ -101,13 +103,10 @@ final class MigrationSyncGate: @unchecked Sendable {
         self.overdueProvider = overdueProvider
         self.logger = logger
 
-        let fileManager = FileManager.default
-        if !fileManager.fileExists(atPath: directory.path) {
-            do {
-                try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-            } catch {
-                logger.warn("MigrationSyncGate: failed to create storage directory: \(error)")
-            }
+        do {
+            try BackupExcludedStorage.provision(directory: directory)
+        } catch {
+            logger.warn("MigrationSyncGate: failed to provision the storage directory (backup exclusion may be missing): \(error)")
         }
 
         // Load the in-memory `resumeAt` cache from the file exactly once, here -- every subsequent
