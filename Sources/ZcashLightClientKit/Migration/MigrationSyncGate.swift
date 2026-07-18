@@ -80,12 +80,17 @@ final class MigrationSyncGate: @unchecked Sendable {
     /// `currentResumeAt()` / `currentlyBlocked()` / `markBroadcast()` / subscribe would then hang too,
     /// since the thread that deadlocked never releases the lock it holds.
     ///
-    /// The ordering rule this buys: `subscriberAttached()`, `subscriberDetached()`, `startTicking()`,
-    /// and `stopTicking()` touch only `subscriptionLock` and must never acquire `emissionLock`;
-    /// `publish(_:generation:)` and anything reachable from it while `emissionLock` is held (in
-    /// practice: only `blockedSubject.send(_:)`, and whatever a subscriber's synchronous callback
-    /// does in response) must never acquire `subscriptionLock`. No code path currently needs both
-    /// locks at once -- keep it that way rather than defining an acquisition order between them.
+    /// The ordering rule this buys is one-way, not "never both": `subscriberAttached()`,
+    /// `subscriberDetached()`, `startTicking()`, and `stopTicking()` touch only `subscriptionLock`
+    /// and must never acquire `emissionLock` -- that is the invariant that actually prevents the
+    /// deadlock described above. The reverse nesting is deliberate and safe: `publish(_:generation:)`
+    /// legitimately holds `emissionLock` across `blockedSubject.send(_:)`, and that send can
+    /// synchronously re-enter this instance via a subscriber's synchronous cancel
+    /// (-> `subscriberDetached()`, which acquires `subscriptionLock`) -- so `emissionLock` ->
+    /// `subscriptionLock` is a real, one-way nesting this type relies on. What must never happen is
+    /// the reverse acquisition order; keep it that way rather than letting subscription-side code
+    /// reach back into `emissionLock`. See `publish(_:generation:)`'s doc for the different,
+    /// currently-unreachable re-entrancy hazard this same nesting creates for `emissionLock` itself.
     private let subscriptionLock = NSLock()
     /// Live subscriber count of `blockedStream`, guarded by `subscriptionLock`. The ticker task runs
     /// only while this is > 0: `subscriberAttached()` starts it on the 0 -> 1 transition,
@@ -308,6 +313,15 @@ final class MigrationSyncGate: @unchecked Sendable {
     /// though `send(_:)` can synchronously re-enter this instance (a subscriber cancelling from
     /// inside its own value handler, see `subscriptionLock`'s doc): the only re-entrant call that path
     /// reaches is `subscriberDetached()`, which acquires `subscriptionLock`, never this lock.
+    ///
+    /// - Warning: That safety is specific to the cancel path. A subscriber's synchronous
+    ///   value-handling callback must never call back into `currentResumeAt()`,
+    ///   `currentlyBlocked(hasOverdue:)`, or `markBroadcast()` from inside its handler for this
+    ///   emission: all three acquire `emissionLock`, which -- unlike `subscriptionLock` -- this
+    ///   thread is already holding right here, and `NSLock` is non-recursive, so a same-thread
+    ///   re-acquisition would deadlock. No shipped subscriber does this today (only cancellation
+    ///   reaches back in, and only into `subscriptionLock`), so the hazard is currently unreachable,
+    ///   not exercised.
     private func publish(_ blocked: Bool, generation: UInt64) {
         emissionLock.lock()
         defer { emissionLock.unlock() }
@@ -337,6 +351,10 @@ final class MigrationSyncGate: @unchecked Sendable {
         do {
             let data = try Data(contentsOf: fileURL)
             let state = try JSONDecoder().decode(GateState.self, from: data)
+            guard state.version == Self.currentVersion else {
+                logger.warn("MigrationSyncGate: ignoring sync-gate file with unknown version \(state.version)")
+                return nil
+            }
             return Date(timeIntervalSince1970: state.resumeAtEpochSeconds)
         } catch {
             logger.warn("MigrationSyncGate: ignoring corrupt sync-gate file: \(error)")

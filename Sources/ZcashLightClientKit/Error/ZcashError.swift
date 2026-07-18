@@ -587,7 +587,7 @@ public enum ZcashError: Equatable, Error {
     /// ZRUST0123
     case rustMigrationPendingTransferProposal(_ rustError: String)
     /// Tor was requested for a migration broadcast but could not be established.
-    /// Reserved for the T5 migration broadcaster/actor; not thrown by the welding layer itself.
+    /// Thrown by MigrationBroadcaster when the dedicated migration Tor runtime or an isolated connection cannot be established before the submit attempt; the transaction was not broadcast.
     /// ZRUST0121
     case migrationTorUnavailable
     /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.

@@ -313,7 +313,7 @@ final class MigrationFFITests: XCTestCase {
         let storageDirectory = try makeUniqueStorageDirectory()
         defer { try? FileManager.default.removeItem(at: storageDirectory) }
 
-        let broadcaster = UnusedBroadcaster()
+        let broadcaster = ScriptedBroadcaster(script: .throwing(ZcashError.migrationTorUnavailable))
         let migration = OrchardMigration(
             welding: rustBackend,
             accountUUID: account,
@@ -332,7 +332,7 @@ final class MigrationFFITests: XCTestCase {
 
         let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
         XCTAssertNil(result)
-        XCTAssertEqual(broadcaster.broadcastCallCount, 0)
+        XCTAssertEqual(broadcaster.receivedCalls.count, 0)
 
         let rescheduled = try await migration.rescheduleOverdueTransfer()
         XCTAssertNil(rescheduled)
@@ -407,21 +407,5 @@ final class MigrationFFITests: XCTestCase {
         )
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
-    }
-}
-
-/// A ``MigrationBroadcasting`` fake that always throws if ever called. Used to prove a nil-due-
-/// transfer path never reaches the broadcaster, mirroring the call-counting style of
-/// `FailClosedBroadcaster` in MigrationLogicTests.swift.
-private final class UnusedBroadcaster: MigrationBroadcasting {
-    private(set) var broadcastCallCount = 0
-
-    func broadcast(
-        rawTransaction: Data,
-        to endpoint: LightWalletEndpoint,
-        useTor: Bool
-    ) async throws -> MigrationBroadcastOutcome {
-        broadcastCallCount += 1
-        throw ZcashError.migrationTorUnavailable
     }
 }

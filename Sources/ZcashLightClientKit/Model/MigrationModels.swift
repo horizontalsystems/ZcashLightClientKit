@@ -105,11 +105,6 @@ public struct MigrationSchedule: Equatable, Sendable, Codable {
     /// A rough estimate of how long the schedule takes to fully execute, in hours.
     public let estimatedDurationHours: Int
 
-    /// Whether this schedule has no transfers.
-    public var isEmpty: Bool {
-        transfers.isEmpty
-    }
-
     /// Creates a `MigrationSchedule`.
     public init(transfers: [MigrationTransferProposal], estimatedDurationHours: Int) {
         self.transfers = transfers

@@ -277,12 +277,13 @@ actor MigrationBroadcaster: MigrationBroadcasting {
     /// Builds and bootstraps a fresh dedicated Tor client rooted at `migrationTorDir`. The default
     /// ``torClientFactory``; bootstraps eagerly so a runtime failure surfaces here (fail-closed)
     /// rather than mid-submit.
+    ///
+    /// - Note: Does not pre-create `migrationTorDir` itself: `TorClient.prepare()` ->
+    ///   `resolveRuntime()` already ensures the directory exists before creating the runtime. Same
+    ///   fail-closed error surface either way -- a directory-creation failure from either layer is
+    ///   caught by ``broadcastOverTor(rawTransaction:to:)`` and reported as
+    ///   ``ZcashError/migrationTorUnavailable``.
     private static func bootstrapTorClient(migrationTorDir: URL) async throws -> TorClient {
-        let fileManager = FileManager.default
-        if !fileManager.fileExists(atPath: migrationTorDir.path) {
-            try fileManager.createDirectory(at: migrationTorDir, withIntermediateDirectories: true)
-        }
-
         let client = TorClient(torDir: migrationTorDir)
         try await client.prepare()
         return client

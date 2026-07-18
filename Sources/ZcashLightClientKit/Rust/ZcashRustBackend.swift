@@ -1668,16 +1668,7 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
             )
         }
 
-        let idsCStrings = makeCStrings(schedule.transfers.map { $0.id })
-        defer { freeCStrings(idsCStrings) }
-        let idsConstPointers = constPointers(idsCStrings)
-
-        let amounts = schedule.transfers.map { $0.amount.amount }
-        let anchorHeights = schedule.transfers.map { Int64($0.anchorHeight) }
-        let nextExecutableAfterHeights = schedule.transfers.map { Int64($0.nextExecutableAfterHeight) }
-        let expiryHeights = schedule.transfers.map { Int64($0.expiryHeight) }
-
-        let success = idsConstPointers.withUnsafeBufferPointer { idsPtr in
+        let success = withScheduleFFIArgs(schedule.transfers) { idsPtr, amounts, anchorHeights, nextExecutableAfterHeights, expiryHeights in
             zcashlc_migration_sign_and_store_schedule(
                 dbData.0,
                 dbData.1,
@@ -1753,16 +1744,20 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
 
     @DBActor
     func migrationExtractBroadcastTx(pczt: Data, for account: AccountUUID) async throws -> Data {
-        let pcztBytes = pczt.bytes
+        let txPtr: UnsafeMutablePointer<FfiBoxedSlice>? = pczt.withUnsafeBytes { buffer in
+            guard let bufferPtr = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return nil
+            }
 
-        let txPtr = zcashlc_migration_extract_broadcast_tx(
-            dbData.0,
-            dbData.1,
-            account.id,
-            networkType.networkId,
-            pcztBytes,
-            UInt(pcztBytes.count)
-        )
+            return zcashlc_migration_extract_broadcast_tx(
+                dbData.0,
+                dbData.1,
+                account.id,
+                networkType.networkId,
+                bufferPtr,
+                UInt(pczt.count)
+            )
+        }
 
         guard let txPtr else {
             throw ZcashError.rustMigrationExtractBroadcastTx(
@@ -1918,16 +1913,20 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
 
     @DBActor
     func migrationStoreSignedNoteSplitPczt(_ pczt: Data, for account: AccountUUID) async throws -> PreparedMigrationTransfer {
-        let signedBytes = pczt.bytes
+        let preparedPtr: UnsafeMutablePointer<FfiPreparedTransfer>? = pczt.withUnsafeBytes { buffer in
+            guard let bufferPtr = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return nil
+            }
 
-        let preparedPtr = zcashlc_migration_store_signed_note_split_pczt(
-            dbData.0,
-            dbData.1,
-            account.id,
-            networkType.networkId,
-            signedBytes,
-            UInt(signedBytes.count)
-        )
+            return zcashlc_migration_store_signed_note_split_pczt(
+                dbData.0,
+                dbData.1,
+                account.id,
+                networkType.networkId,
+                bufferPtr,
+                UInt(pczt.count)
+            )
+        }
 
         guard let preparedPtr else {
             throw ZcashError.rustMigrationStoreSignedNoteSplitPczt(
@@ -1957,16 +1956,7 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
             )
         }
 
-        let idsCStrings = makeCStrings(schedule.transfers.map { $0.id })
-        defer { freeCStrings(idsCStrings) }
-        let idsConstPointers = constPointers(idsCStrings)
-
-        let amounts = schedule.transfers.map { $0.amount.amount }
-        let anchorHeights = schedule.transfers.map { Int64($0.anchorHeight) }
-        let nextExecutableAfterHeights = schedule.transfers.map { Int64($0.nextExecutableAfterHeight) }
-        let expiryHeights = schedule.transfers.map { Int64($0.expiryHeight) }
-
-        let pcztsPtr = idsConstPointers.withUnsafeBufferPointer { idsPtr in
+        let pcztsPtr = withScheduleFFIArgs(schedule.transfers) { idsPtr, amounts, anchorHeights, nextExecutableAfterHeights, expiryHeights in
             zcashlc_migration_create_unsigned_transfer_pczts(
                 dbData.0,
                 dbData.1,
@@ -2012,16 +2002,14 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
         defer { freeCStrings(idsCStrings) }
         let idsConstPointers = constPointers(idsCStrings)
 
+        // One owned buffer per pczt, each populated with a single `copyBytes` call. The FFI call
+        // needs every pczt's bytes alive as an independent buffer simultaneously (parallel
+        // `pczts`/`pczt_lens` arrays), so unlike the single-pczt calls above this cannot be scoped to
+        // one `withUnsafeBytes`; `copyBytes(to:count:)` still keeps it to exactly one copy per pczt,
+        // instead of the previous `.bytes` + `ContiguousArray` + manual `initialize(from:count:)` chain.
         let pcztBuffers: [UnsafeMutablePointer<UInt8>] = signed.map { transfer in
-            let contiguousBytes = ContiguousArray(transfer.pczt.bytes)
-            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: contiguousBytes.count)
-
-            contiguousBytes.withUnsafeBufferPointer { bytesPtr in
-                if let baseAddress = bytesPtr.baseAddress {
-                    buffer.initialize(from: baseAddress, count: bytesPtr.count)
-                }
-            }
-
+            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: transfer.pczt.count)
+            transfer.pczt.copyBytes(to: buffer, count: transfer.pczt.count)
             return buffer
         }
         defer { pcztBuffers.forEach { $0.deallocate() } }
@@ -2469,6 +2457,37 @@ private func freeCStrings(_ pointers: [UnsafeMutablePointer<CChar>?]) {
 /// `UnsafeMutablePointer` so `freeCStrings` can free it).
 private func constPointers(_ owned: [UnsafeMutablePointer<CChar>?]) -> [UnsafePointer<CChar>?] {
     owned.map { pointer in pointer.map { UnsafePointer($0) } }
+}
+
+/// Builds the parallel `(ids, amounts, anchorHeights, nextExecutableAfterHeights, expiryHeights)`
+/// FFI arrays a `MigrationTransferProposal` schedule marshals to, scopes the owned `ids` C strings
+/// to `body`'s lifetime, and hands `body` the live `ids` buffer pointer alongside the plain value
+/// arrays. Shared by every FFI call that takes a whole schedule (`migrationSignAndStoreSchedule`,
+/// `migrationCreateUnsignedTransferPczts`) -- previously this exact marshaling was duplicated
+/// verbatim at both call sites, which the review flagged as a memory-unsafety drift risk (the two
+/// copies could silently diverge on array layout/ordering).
+private func withScheduleFFIArgs<T>(
+    _ transfers: [MigrationTransferProposal],
+    _ body: (
+        _ idsPtr: UnsafeBufferPointer<UnsafePointer<CChar>?>,
+        _ amounts: [Int64],
+        _ anchorHeights: [Int64],
+        _ nextExecutableAfterHeights: [Int64],
+        _ expiryHeights: [Int64]
+    ) throws -> T
+) rethrows -> T {
+    let idsCStrings = makeCStrings(transfers.map { $0.id })
+    defer { freeCStrings(idsCStrings) }
+    let idsConstPointers = constPointers(idsCStrings)
+
+    let amounts = transfers.map { $0.amount.amount }
+    let anchorHeights = transfers.map { Int64($0.anchorHeight) }
+    let nextExecutableAfterHeights = transfers.map { Int64($0.nextExecutableAfterHeight) }
+    let expiryHeights = transfers.map { Int64($0.expiryHeight) }
+
+    return try idsConstPointers.withUnsafeBufferPointer { idsPtr in
+        try body(idsPtr, amounts, anchorHeights, nextExecutableAfterHeights, expiryHeights)
+    }
 }
 
 // swiftlint:disable large_tuple line_length file_length

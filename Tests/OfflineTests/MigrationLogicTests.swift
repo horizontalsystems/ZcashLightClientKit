@@ -781,7 +781,7 @@ final class MigrationLogicTests: ZcashTestCase {
         // rather than taking the whole test run down with it.
         welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
 
-        let fakeBroadcaster = FailClosedBroadcaster()
+        let fakeBroadcaster = ScriptedBroadcaster(script: .throwing(ZcashError.migrationTorUnavailable))
         let gate = makeGate(account: accountA, clock: TestClock(referenceDate))
 
         let migration = OrchardMigration(
@@ -802,7 +802,7 @@ final class MigrationLogicTests: ZcashTestCase {
             XCTFail("Expected migrationTorUnavailable but got \(error)")
         }
 
-        XCTAssertEqual(fakeBroadcaster.broadcastCallCount, 1)
+        XCTAssertEqual(fakeBroadcaster.receivedCalls.count, 1)
         XCTAssertFalse(welding.migrationRecordTransferResultTransferIdResultForCalled)
         XCTAssertNil(gate.currentResumeAt())
     }
@@ -829,7 +829,7 @@ final class MigrationLogicTests: ZcashTestCase {
             welding: welding,
             accountUUID: account,
             defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
-            broadcaster: FailClosedBroadcaster(),
+            broadcaster: ScriptedBroadcaster(script: .throwing(ZcashError.migrationTorUnavailable)),
             syncGate: makeGate(account: account, clock: TestClock(referenceDate)),
             logger: logger
         )
@@ -846,15 +846,6 @@ final class MigrationLogicTests: ZcashTestCase {
             )
         }
         return MigrationSchedule(transfers: transfers, estimatedDurationHours: count * 6)
-    }
-}
-
-/// A mutable clock for injecting deterministic time into `MigrationSyncGate` under test.
-private final class TestClock: @unchecked Sendable {
-    var now: Date
-
-    init(_ now: Date) {
-        self.now = now
     }
 }
 
@@ -917,22 +908,6 @@ private actor CallCountingOverdueProvider {
     func increment() -> Int {
         count += 1
         return count
-    }
-}
-
-/// A fake ``MigrationBroadcasting`` that always fails closed with `migrationTorUnavailable`, as the
-/// real ``MigrationBroadcaster`` does on a pre-submit Tor failure. Lets the composition test drive
-/// `OrchardMigration` without any real network I/O.
-private final class FailClosedBroadcaster: MigrationBroadcasting {
-    private(set) var broadcastCallCount = 0
-
-    func broadcast(
-        rawTransaction: Data,
-        to endpoint: LightWalletEndpoint,
-        useTor: Bool
-    ) async throws -> MigrationBroadcastOutcome {
-        broadcastCallCount += 1
-        throw ZcashError.migrationTorUnavailable
     }
 }
 

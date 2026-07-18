@@ -179,14 +179,14 @@ public actor OrchardMigration {
             }
         }
 
-        let logger = OrchardMigration.makeLogger(from: config.loggingPolicy)
+        let logger = config.loggingPolicy.makeLogger(category: "migrationLogs")
         let welding = ZcashRustBackend(
             dbData: config.dataDbURL,
             fsBlockDbRoot: config.fsBlockDbRoot,
             spendParamsPath: config.spendParamsURL,
             outputParamsPath: config.outputParamsURL,
             networkType: config.network.networkType,
-            logLevel: OrchardMigration.makeRustLogging(from: config.loggingPolicy),
+            logLevel: config.loggingPolicy.makeRustLogging(),
             // Migration welding calls are data-db operations that never consult these flags; the
             // dedicated broadcaster owns all migration networking.
             sdkFlags: SDKFlags(torEnabled: false, exchangeRateEnabled: false)
@@ -543,43 +543,5 @@ public actor OrchardMigration {
             try await welding.migrationRecordTransferResult(transferId: prepared.id, result: result, for: accountUUID)
         }
         return result
-    }
-
-    private static func makeLogger(from loggingPolicy: Initializer.LoggingPolicy) -> Logger {
-        switch loggingPolicy {
-        case let .default(logLevel):
-            return OSLogger(logLevel: logLevel, category: "migrationLogs")
-        case let .custom(customLogger):
-            return customLogger
-        case .noLogging:
-            return NullLogger()
-        }
-    }
-
-    private static func makeRustLogging(from loggingPolicy: Initializer.LoggingPolicy) -> RustLogging {
-        switch loggingPolicy {
-        case .default(let logLevel):
-            return OrchardMigration.rustLogging(for: logLevel)
-        case .custom(let customLogger):
-            guard let logLevel = customLogger.maxLogLevel() else {
-                return RustLogging.off
-            }
-            return OrchardMigration.rustLogging(for: logLevel)
-        case .noLogging:
-            return RustLogging.off
-        }
-    }
-
-    private static func rustLogging(for logLevel: OSLogger.LogLevel) -> RustLogging {
-        switch logLevel {
-        case .debug:
-            return RustLogging.debug
-        case .info, .event:
-            return RustLogging.info
-        case .warning:
-            return RustLogging.warn
-        case .error:
-            return RustLogging.error
-        }
     }
 }

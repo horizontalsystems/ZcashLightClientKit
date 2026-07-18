@@ -497,11 +497,11 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
 
     // MARK: - Helpers
 
-    private func makeMigration(broadcaster: any MigrationBroadcasting, endpoint: LightWalletEndpoint? = nil) -> OrchardMigration {
+    private func makeMigration(broadcaster: any MigrationBroadcasting) -> OrchardMigration {
         OrchardMigration(
             welding: welding,
             accountUUID: accountA,
-            defaultSubmissionEndpoint: endpoint ?? defaultEndpoint,
+            defaultSubmissionEndpoint: defaultEndpoint,
             broadcaster: broadcaster,
             syncGate: gate,
             logger: logger
@@ -526,17 +526,6 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
     }
 }
 
-/// A mutable clock for injecting deterministic time into `MigrationSyncGate` under test. Mirrors
-/// MigrationLogicTests.swift's private `TestClock` (file-scoped there, so duplicated here rather
-/// than shared).
-private final class TestClock: @unchecked Sendable {
-    var now: Date
-
-    init(_ now: Date) {
-        self.now = now
-    }
-}
-
 /// Records the order in which the broadcast composition's collaborators are invoked, so a test can
 /// assert the exact sign -> extract -> broadcast -> record sequence
 /// `OrchardMigration.broadcastAndRecord` promises. `OrchardMigration` is an actor and every awaited
@@ -546,40 +535,6 @@ private final class CompositionOrderRecorder {
 
     func record(_ event: String) {
         events.append(event)
-    }
-}
-
-/// A ``MigrationBroadcasting`` fake whose outcome (or thrown error) is scripted by the test, and
-/// which records every call's `(endpoint, useTor)` so tests can assert broadcaster single-endpoint
-/// discipline. Generalizes MigrationLogicTests.swift's `FailClosedBroadcaster` (which only ever
-/// throws) to also cover the outcome-returning branches this file needs.
-private final class ScriptedBroadcaster: MigrationBroadcasting {
-    enum Script {
-        case outcome(MigrationBroadcastOutcome)
-        case throwing(Error)
-    }
-
-    private(set) var receivedCalls: [(endpoint: LightWalletEndpoint, useTor: Bool)] = []
-    var onBroadcast: (() -> Void)?
-    private let script: Script
-
-    init(script: Script) {
-        self.script = script
-    }
-
-    func broadcast(
-        rawTransaction: Data,
-        to endpoint: LightWalletEndpoint,
-        useTor: Bool
-    ) async throws -> MigrationBroadcastOutcome {
-        receivedCalls.append((endpoint: endpoint, useTor: useTor))
-        onBroadcast?()
-        switch script {
-        case .outcome(let outcome):
-            return outcome
-        case .throwing(let error):
-            throw error
-        }
     }
 }
 
