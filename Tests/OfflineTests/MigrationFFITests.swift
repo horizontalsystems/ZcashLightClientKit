@@ -216,6 +216,11 @@ final class MigrationFFITests: XCTestCase {
 
         let publicHeight = try XCTUnwrap(OrchardMigration.ironwoodActivationHeight(for: .mainnet))
         XCTAssertEqual(publicHeight, height)
+
+        // The public `ZcashNetwork.ironwoodActivationHeight` extension (the app-facing home that
+        // replaces hosts' hardcoded NU heights) resolves to the same value.
+        let networkHeight = try XCTUnwrap(ZcashNetworkBuilder.network(for: .mainnet).ironwoodActivationHeight)
+        XCTAssertEqual(networkHeight, height)
     }
 
     /// Verified against the pinned rust source directly: zcash_protocol 0.10.0 @ e0e1277
@@ -225,6 +230,34 @@ final class MigrationFFITests: XCTestCase {
     func testIronwoodActivationHeightTestnet() throws {
         let height = try XCTUnwrap(ZcashRustBackend.ironwoodActivationHeight(networkType: .testnet))
         XCTAssertEqual(height, 4_134_000)
+
+        // The public `ZcashNetwork.ironwoodActivationHeight` extension resolves to the same value.
+        let networkHeight = try XCTUnwrap(ZcashNetworkBuilder.network(for: .testnet).ironwoodActivationHeight)
+        XCTAssertEqual(networkHeight, height)
+    }
+
+    /// The public `ZcashNetwork.ironwoodActivationHeight` extension on a custom (regtest-slot)
+    /// network resolves through the same FFI path and reports `nil` -- the documented "no known
+    /// Ironwood activation for that network" case: the regtest network id carries no fixed NU6.3
+    /// height. Registers the same idempotent custom heights as
+    /// `testOrchardMigrationRegistersCustomActivationHeightsOnInit` /
+    /// `RegtestActivationHeightsTests.testRegtestConsensusBranchIdReflectsCustomActivationHeights`
+    /// (`zcashlc_set_custom_network` is process-global and a conflicting re-registration asserts, so
+    /// identical values keep every registrant idempotent regardless of run order).
+    func testIronwoodActivationHeightForCustomNetworkIsNil() {
+        let activationHeights = NetworkActivationHeights(
+            overwinter: 1,
+            sapling: 1,
+            blossom: 1,
+            heartwood: 1,
+            canopy: 1,
+            nu5: 100,
+            nu6: 200
+        )
+        _ = ZcashRustBackend.setCustomNetwork(base: .regtest, activationHeights)
+        let network = ZcashNetworkBuilder.custom(base: .mainnet, activationHeights: activationHeights)
+
+        XCTAssertNil(network.ironwoodActivationHeight)
     }
 
     // MARK: - Marshaling determinism

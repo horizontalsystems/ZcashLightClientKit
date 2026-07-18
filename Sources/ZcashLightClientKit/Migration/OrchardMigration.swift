@@ -34,7 +34,7 @@ public struct MigrationNetworkPrivacyOptions: Equatable {
     }
 }
 
-/// The public, app-facing entry point for driving an Orchard -> Ironwood pool migration for one
+/// The app-facing entry point for driving an Orchard -> Ironwood pool migration for one
 /// account.
 ///
 /// `OrchardMigration` is deliberately independent of ``Synchronizer``: the app needs
@@ -47,7 +47,7 @@ public struct MigrationNetworkPrivacyOptions: Equatable {
 /// ``MigrationBroadcaster``, and a persisted ``MigrationSyncGate`` (the 10-minute post-broadcast
 /// privacy buffer plus the overdue-transfer block). The engine owns all migration state, including
 /// the committed schedule; the SDK keeps no local copy of the proposal list.
-public actor OrchardMigration {
+actor OrchardMigration {
     /// The immutable configuration an ``OrchardMigration`` is built from.
     ///
     /// Beyond the migration's own inputs, this carries the paths the underlying `ZcashRustBackend`
@@ -61,29 +61,29 @@ public actor OrchardMigration {
     ///   `LoggingPolicy.custom(Logger)` cannot be (a `Logger` is a non-`Sendable` reference). The
     ///   conformance is not needed: a `Config` only flows through this actor's synchronous
     ///   (nonisolated) initializer, never across an isolation boundary.
-    public struct Config {
+    struct Config {
         /// The wallet's data database — the migration engine's entire persisted state lives here.
-        public let dataDbURL: URL
+        let dataDbURL: URL
         /// Filesystem root of the compact-block cache. Pass-through: required by the backend
         /// initializer, unused by migration.
-        public let fsBlockDbRoot: URL
+        let fsBlockDbRoot: URL
         /// Sapling spend-parameters file. Pass-through: required by the backend initializer, unused
         /// by migration signing.
-        public let spendParamsURL: URL
+        let spendParamsURL: URL
         /// Sapling output-parameters file. Pass-through: required by the backend initializer, unused
         /// by migration signing.
-        public let outputParamsURL: URL
+        let outputParamsURL: URL
         /// The network this wallet is on.
-        public let network: ZcashNetwork
+        let network: ZcashNetwork
         /// The account this migration is bound to.
-        public let accountUUID: AccountUUID
+        let accountUUID: AccountUUID
         /// The main Tor directory; the dedicated migration Tor client is provisioned in its
         /// `migration_tor` subdirectory.
-        public let torDirURL: URL
+        let torDirURL: URL
         /// Directory for the SDK's general storage; the per-account sync-gate file lives here.
-        public let generalStorageURL: URL
+        let generalStorageURL: URL
         /// The logging policy, mirroring ``Initializer``'s.
-        public let loggingPolicy: Initializer.LoggingPolicy
+        let loggingPolicy: Initializer.LoggingPolicy
 
         /// Creates a configuration.
         ///
@@ -97,7 +97,7 @@ public actor OrchardMigration {
         ///   - torDirURL: the main Tor directory.
         ///   - generalStorageURL: directory for the per-account sync-gate file.
         ///   - loggingPolicy: the logging policy.
-        public init(
+        init(
             dataDbURL: URL,
             fsBlockDbRoot: URL,
             spendParamsURL: URL,
@@ -122,7 +122,7 @@ public actor OrchardMigration {
 
     /// The post-broadcast privacy buffer: how long sync stays paused after a migration broadcast so
     /// the broadcast is not correlated with a fresh sync. A fixed production value.
-    public static let privacySyncBufferDuration: TimeInterval = 600
+    static let privacySyncBufferDuration: TimeInterval = 600
 
     /// The NU6.3 (Ironwood) activation height for `networkType`, or `nil` when NU6.3 is unset for
     /// that network. Stateless — no database access, and safe to call before constructing an
@@ -131,8 +131,11 @@ public actor OrchardMigration {
     ///
     /// - Note: Also returns `nil` for a network id outside `{testnet, mainnet}` (e.g. `.regtest`),
     ///   which has no fixed NU6.3 height; callers are expected to pass `.testnet`/`.mainnet`.
-    public static func ironwoodActivationHeight(for networkType: NetworkType) -> BlockHeight? {
-        ZcashRustBackend.ironwoodActivationHeight(networkType: networkType)
+    ///
+    /// Delegates to the canonical ``ZcashNetwork/ironwoodActivationHeight`` so the SDK has a single
+    /// path to the underlying backend rather than two independent forwarders.
+    static func ironwoodActivationHeight(for networkType: NetworkType) -> BlockHeight? {
+        ZcashNetworkBuilder.network(for: networkType).ironwoodActivationHeight
     }
 
     private let welding: ZcashRustBackendWelding
@@ -158,7 +161,7 @@ public actor OrchardMigration {
     ///   backend (see the type doc), so it cannot rely on an `Initializer` having already registered
     ///   it -- an app may construct this before any `Initializer` exists at all. Process-global (see
     ///   `MIGRATING.md`); a conflicting re-registration is a host configuration bug (`assertionFailure`).
-    public init(config: Config) {
+    init(config: Config) {
         if let activationHeights = config.network.customActivationHeights {
             let cleanRegistration = ZcashRustBackend.setCustomNetwork(
                 base: config.network.customNetworkBase ?? config.network.networkType,
@@ -225,12 +228,12 @@ public actor OrchardMigration {
 
     /// The current Orchard -> Ironwood migration state. Also the reconciliation hub: call it on
     /// launch and after every migration operation.
-    public func migrationState() async throws -> MigrationState {
+    func migrationState() async throws -> MigrationState {
         try await welding.migrationState(for: accountUUID)
     }
 
     /// Live migration progress, or `nil` when no migration is in progress.
-    public func migrationProgress() async throws -> MigrationProgress? {
+    func migrationProgress() async throws -> MigrationProgress? {
         try await welding.migrationProgress(for: accountUUID)
     }
 
@@ -240,12 +243,12 @@ public actor OrchardMigration {
     ///
     /// - Note: Requires at least one completed sync. On a wallet that has never completed a sync (no
     ///   chain tip known) this throws rather than returning `false`.
-    public func isNoteSplitNeeded() async throws -> Bool {
+    func isNoteSplitNeeded() async throws -> Bool {
         try await welding.migrationIsNoteSplitNeeded(for: accountUUID)
     }
 
     /// The optimal note split for the spendable Orchard balance.
-    public func prepareNoteSplit() async throws -> NoteSplitProposal {
+    func prepareNoteSplit() async throws -> NoteSplitProposal {
         try await welding.migrationPrepareNoteSplit(for: accountUUID)
     }
 
@@ -268,7 +271,7 @@ public actor OrchardMigration {
     /// Broadcast flows are single-flight on this actor: when another broadcast-performing call
     /// (this method or ``executeNextPendingTransfer(options:)``) is in flight, this call first waits
     /// for it to finish — it never broadcasts concurrently with it and never throws on contention.
-    public func submitNoteSplit(
+    func submitNoteSplit(
         proposal: NoteSplitProposal,
         usk: UnifiedSpendingKey,
         options: MigrationNetworkPrivacyOptions
@@ -283,13 +286,13 @@ public actor OrchardMigration {
 
     /// The full migration schedule for the spendable Orchard balance. When `includeResidual` is
     /// `true` and a worthwhile residual exists, one extra transfer for it is appended.
-    public func proposeMigrationTransfers(includeResidual: Bool = false) async throws -> MigrationSchedule {
+    func proposeMigrationTransfers(includeResidual: Bool = false) async throws -> MigrationSchedule {
         try await welding.migrationProposeTransfers(includeResidual: includeResidual, for: accountUUID)
     }
 
     /// Proposes the immediate (single-transaction) migration: sweeps the whole spendable Orchard
     /// balance into one Ironwood output, executable now.
-    public func proposeImmediateMigration() async throws -> MigrationSchedule {
+    func proposeImmediateMigration() async throws -> MigrationSchedule {
         try await welding.migrationProposeImmediateTransfers(for: accountUUID)
     }
 
@@ -298,7 +301,7 @@ public actor OrchardMigration {
     ///
     /// - Note: Requires at least one completed sync. On a wallet that has never completed a sync (no
     ///   chain tip known) this throws rather than returning `nil`.
-    public func residualAfterMigration() async throws -> Zatoshi? {
+    func residualAfterMigration() async throws -> Zatoshi? {
         try await welding.migrationResidualAfterMigration(for: accountUUID)
     }
 
@@ -306,14 +309,14 @@ public actor OrchardMigration {
     ///
     /// The SDK does not retain the proposal list: hosts that need to render the committed schedule
     /// later must persist it themselves at confirmation time.
-    public func signAndStoreMigrationSchedule(_ schedule: MigrationSchedule, usk: UnifiedSpendingKey) async throws {
+    func signAndStoreMigrationSchedule(_ schedule: MigrationSchedule, usk: UnifiedSpendingKey) async throws {
         try await welding.migrationSignAndStoreSchedule(schedule, usk: usk, for: accountUUID)
     }
 
     // MARK: - Background execution
 
     /// Whether a sync is required before the next transfer can proceed.
-    public func isSyncRequiredBeforeNextTransfer() async throws -> Bool {
+    func isSyncRequiredBeforeNextTransfer() async throws -> Bool {
         try await welding.migrationIsSyncRequired(for: accountUUID)
     }
 
@@ -342,7 +345,7 @@ public actor OrchardMigration {
     ///   split as the next due transfer, so this method broadcasts that split first — it keeps
     ///   returning the split's prepared transfer until the split is reported broadcast, and only then
     ///   advances to the scheduled transfers.
-    public func executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions) async throws -> MigrationTransferResult? {
+    func executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions) async throws -> MigrationTransferResult? {
         try await serializedBroadcastFlow { () async throws -> MigrationTransferResult? in
             guard let prepared = try await welding.migrationNextDueTransfer(for: accountUUID) else {
                 return nil
@@ -364,7 +367,7 @@ public actor OrchardMigration {
     /// - Note: Always consults the overdue query fresh (`await`s the engine), unlike
     ///   ``syncBlockedStream``'s synchronous subscribe-time seed -- see that property's documented
     ///   caveat about the two briefly disagreeing right after relaunch.
-    public func isSyncBlocked() async -> Bool {
+    func isSyncBlocked() async -> Bool {
         let hasOverdue = (try? await welding.migrationHasOverdueTransfers(for: accountUUID)) ?? false
         return syncGate.currentlyBlocked(hasOverdue: hasOverdue)
     }
@@ -386,20 +389,20 @@ public actor OrchardMigration {
     ///   corrects itself with its first asynchronous re-evaluation (the next tick, or sooner if a
     ///   broadcast happens first). A subscriber that must be correct from its very first value should
     ///   pair this stream with an initial ``isSyncBlocked()`` call rather than trusting the seed alone.
-    public nonisolated var syncBlockedStream: AnyPublisher<Bool, Never> {
+    nonisolated var syncBlockedStream: AnyPublisher<Bool, Never> {
         syncGate.blockedStream
     }
 
     // MARK: - On-launch reconciliation
 
     /// Whether any scheduled transfer is past its send height but not yet broadcast.
-    public func hasOverdueTransfers() async throws -> Bool {
+    func hasOverdueTransfers() async throws -> Bool {
         try await welding.migrationHasOverdueTransfers(for: accountUUID)
     }
 
     /// Whether the migration is in an invalid state (spendable Orchard remains but no scheduled
     /// transfer covers it).
-    public func hasInvalidTransfers() async throws -> Bool {
+    func hasInvalidTransfers() async throws -> Bool {
         try await welding.migrationHasInvalidTransfers(for: accountUUID)
     }
 
@@ -413,7 +416,7 @@ public actor OrchardMigration {
     /// decision not to broadcast before that window *is* the reschedule. `nil` means there is nothing
     /// to re-arm (no active run, the plan is complete, or only the note-split prep is pending).
     /// - Throws: `rustMigrationPendingTransferProposal` if the engine returns an error.
-    public func rescheduleOverdueTransfer() async throws -> MigrationTransferProposal? {
+    func rescheduleOverdueTransfer() async throws -> MigrationTransferProposal? {
         try await welding.migrationPendingTransferProposal(for: accountUUID)
     }
 
@@ -425,7 +428,7 @@ public actor OrchardMigration {
     /// follow-up ``signAndStoreMigrationSchedule(_:usk:)`` (or PCZT store) then signs and persists.
     /// `includeResidual` should match the choice made when the schedule being restarted was first
     /// proposed.
-    public func restartCurrentMigrationStep(includeResidual: Bool = false) async throws -> MigrationSchedule {
+    func restartCurrentMigrationStep(includeResidual: Bool = false) async throws -> MigrationSchedule {
         try await welding.migrationRestartStep(includeResidual: includeResidual, for: accountUUID)
     }
 
@@ -437,24 +440,24 @@ public actor OrchardMigration {
     /// unchanged but their anchors have moved, so a host that persisted the committed schedule for
     /// display should re-fetch the current heights (e.g. via ``rescheduleOverdueTransfer()``) rather
     /// than trust its stored copy. `includeResidual` should match the schedule's original choice.
-    public func refreshStaleTransfers(usk: UnifiedSpendingKey, includeResidual: Bool = false) async throws -> UInt32 {
+    func refreshStaleTransfers(usk: UnifiedSpendingKey, includeResidual: Bool = false) async throws -> UInt32 {
         try await welding.migrationRefreshStaleTransfers(usk: usk, includeResidual: includeResidual, for: accountUUID)
     }
 
     // MARK: - External signing (PCZT)
 
     /// Builds the note-split transaction as an unsigned, proven PCZT for an external signer.
-    public func createUnsignedNoteSplitPCZT() async throws -> Data {
+    func createUnsignedNoteSplitPCZT() async throws -> Data {
         try await welding.migrationCreateUnsignedNoteSplitPczt(for: accountUUID)
     }
 
     /// Accepts the externally signed note-split PCZT and returns the broadcastable prepared transfer.
-    public func storeSignedNoteSplitPCZT(_ pczt: Data) async throws -> PreparedMigrationTransfer {
+    func storeSignedNoteSplitPCZT(_ pczt: Data) async throws -> PreparedMigrationTransfer {
         try await welding.migrationStoreSignedNoteSplitPczt(pczt, for: accountUUID)
     }
 
     /// Builds one unsigned, proven PCZT per transfer of `schedule` for an external signer.
-    public func createUnsignedTransferPCZTs(for schedule: MigrationSchedule) async throws -> [MigrationUnsignedTransferPczt] {
+    func createUnsignedTransferPCZTs(for schedule: MigrationSchedule) async throws -> [MigrationUnsignedTransferPczt] {
         try await welding.migrationCreateUnsignedTransferPczts(for: schedule, for: accountUUID)
     }
 
@@ -463,7 +466,7 @@ public actor OrchardMigration {
     ///
     /// The SDK does not retain the proposal list: hosts that need to render the committed schedule
     /// later must persist it themselves at confirmation time.
-    public func storeSignedSchedulePCZTs(_ signed: [MigrationSignedTransferPczt]) async throws {
+    func storeSignedSchedulePCZTs(_ signed: [MigrationSignedTransferPczt]) async throws {
         try await welding.migrationStoreSignedSchedulePczts(signed, for: accountUUID)
     }
 
