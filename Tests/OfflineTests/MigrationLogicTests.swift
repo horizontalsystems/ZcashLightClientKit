@@ -1,0 +1,257 @@
+//
+//  MigrationLogicTests.swift
+//  ZcashLightClientKitTests
+//
+
+import Combine
+import XCTest
+@testable import TestUtils
+@testable import ZcashLightClientKit
+
+/// Pure-logic tests for the app-facing migration layer: sync-gate math and file round-trip,
+/// schedule-cache persistence, endpoint resolution, broadcast-result mapping, and reschedule
+/// derivation. No network, no dataDb — every collaborator here is exercised in isolation.
+final class MigrationLogicTests: ZcashTestCase {
+    private let accountA = AccountUUID(id: [UInt8](repeating: 0x11, count: 16))
+    private let accountB = AccountUUID(id: [UInt8](repeating: 0x22, count: 16))
+    private let referenceDate = Date(timeIntervalSince1970: 1_700_000_000)
+    private let buffer: TimeInterval = 600
+
+    // MARK: - Gate math
+
+    func testGateBlockedImmediatelyAfterMark() {
+        // The +600 s buffer starts at `now`, so `now` itself is inside the blocked window.
+        let resumeAt = referenceDate.addingTimeInterval(buffer)
+        XCTAssertTrue(MigrationSyncGate.isBlocked(now: referenceDate, hasOverdue: false, resumeAt: resumeAt))
+    }
+
+    func testGateUnblocksAtExactlyBufferBoundary() {
+        // At exactly `resumeAt` the buffer has elapsed: `now < resumeAt` is false.
+        let resumeAt = referenceDate.addingTimeInterval(buffer)
+        XCTAssertFalse(MigrationSyncGate.isBlocked(now: resumeAt, hasOverdue: false, resumeAt: resumeAt))
+    }
+
+    func testGateOverdueForcesBlockedEvenAfterBufferElapsed() {
+        let resumeAt = referenceDate.addingTimeInterval(buffer)
+        let afterBuffer = resumeAt.addingTimeInterval(1)
+        XCTAssertTrue(MigrationSyncGate.isBlocked(now: afterBuffer, hasOverdue: true, resumeAt: resumeAt))
+    }
+
+    func testGateOverdueForcesBlockedWithoutAnyBuffer() {
+        XCTAssertTrue(MigrationSyncGate.isBlocked(now: referenceDate, hasOverdue: true, resumeAt: nil))
+    }
+
+    func testGateCorruptOrMissingFileUnblockedWhenNoOverdue() {
+        // Corrupt/missing file resolves to `resumeAt == nil`, which is "no gate".
+        XCTAssertFalse(MigrationSyncGate.isBlocked(now: referenceDate, hasOverdue: false, resumeAt: nil))
+    }
+
+    // MARK: - Gate file round-trip
+
+    func testGateFileRoundTripPersistsResumeAt() {
+        let clock = TestClock(referenceDate)
+        let gate = makeGate(account: accountA, clock: clock)
+
+        gate.markBroadcast()
+
+        XCTAssertEqual(gate.currentResumeAt(), referenceDate.addingTimeInterval(buffer))
+        XCTAssertTrue(gate.currentlyBlocked(hasOverdue: false))
+    }
+
+    func testGateUnblocksOnceRealTimePassesTheBuffer() {
+        let clock = TestClock(referenceDate)
+        let gate = makeGate(account: accountA, clock: clock)
+
+        gate.markBroadcast()
+        // Advance the injected clock past the buffer; the persisted resumeAt is unchanged.
+        clock.now = referenceDate.addingTimeInterval(buffer + 1)
+
+        XCTAssertFalse(gate.currentlyBlocked(hasOverdue: false))
+        XCTAssertTrue(gate.currentlyBlocked(hasOverdue: true))
+    }
+
+    func testGateCorruptFileReadsAsNoGate() throws {
+        let gate = makeGate(account: accountA, clock: TestClock(referenceDate))
+        let fileURL = testGeneralStorageDirectory.appendingPathComponent(MigrationSyncGate.fileName(accountUUID: accountA))
+        try Data("not json at all".utf8).write(to: fileURL)
+
+        XCTAssertNil(gate.currentResumeAt())
+        XCTAssertFalse(gate.currentlyBlocked(hasOverdue: false))
+    }
+
+    // MARK: - Schedule cache
+
+    func testScheduleCacheRoundTrip() {
+        let cache = makeCache(account: accountA)
+        let schedule = Self.makeSchedule(count: 3)
+
+        cache.store(schedule)
+
+        XCTAssertEqual(cache.load(), schedule)
+    }
+
+    func testScheduleCacheMissingFileReturnsNil() {
+        let cache = makeCache(account: accountA)
+        XCTAssertNil(cache.load())
+    }
+
+    func testScheduleCacheCorruptFileReturnsNilWithoutThrowing() throws {
+        let cache = makeCache(account: accountA)
+        let fileURL = testGeneralStorageDirectory.appendingPathComponent(MigrationScheduleCache.fileName(accountUUID: accountA))
+        try Data("{ this is not a valid envelope".utf8).write(to: fileURL)
+
+        XCTAssertNil(cache.load())
+    }
+
+    func testScheduleCacheClearRemovesStoredSchedule() {
+        let cache = makeCache(account: accountA)
+        cache.store(Self.makeSchedule(count: 2))
+
+        cache.clear()
+
+        XCTAssertNil(cache.load())
+    }
+
+    func testScheduleCacheFileNamesAreAccountScoped() {
+        let nameA = MigrationScheduleCache.fileName(accountUUID: accountA)
+        let nameB = MigrationScheduleCache.fileName(accountUUID: accountB)
+
+        XCTAssertNotEqual(nameA, nameB)
+        XCTAssertEqual(nameA, "migration_schedule_cache_11111111111111111111111111111111.json")
+        XCTAssertEqual(nameB, "migration_schedule_cache_22222222222222222222222222222222.json")
+    }
+
+    func testScheduleCachesForDifferentAccountsDoNotCollide() {
+        let cacheA = makeCache(account: accountA)
+        let cacheB = makeCache(account: accountB)
+        let scheduleA = Self.makeSchedule(count: 1)
+        let scheduleB = Self.makeSchedule(count: 4)
+
+        cacheA.store(scheduleA)
+        cacheB.store(scheduleB)
+
+        XCTAssertEqual(cacheA.load(), scheduleA)
+        XCTAssertEqual(cacheB.load(), scheduleB)
+    }
+
+    // MARK: - Endpoint resolution
+
+    func testResolveEndpointFallsBackToDefaultWhenUnset() {
+        let defaultEndpoint = LightWalletEndpoint(address: "default.example", port: 9067)
+        let options = MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: nil)
+
+        let resolved = MigrationBroadcaster.resolveEndpoint(options: options, default: defaultEndpoint)
+
+        XCTAssertEqual(resolved, defaultEndpoint)
+    }
+
+    func testResolveEndpointPrefersOverrideWhenSet() {
+        let defaultEndpoint = LightWalletEndpoint(address: "default.example", port: 9067)
+        let override = LightWalletEndpoint(address: "override.example", port: 443)
+        let options = MigrationNetworkPrivacyOptions(useTor: true, submissionEndpoint: override)
+
+        let resolved = MigrationBroadcaster.resolveEndpoint(options: options, default: defaultEndpoint)
+
+        XCTAssertEqual(resolved, override)
+    }
+
+    // MARK: - Result mapping table
+
+    func testMapTransportErrorIsRetryableNetworkError() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(outcome: .transportError, successTxId: "unused"),
+            MigrationTransferResult.networkError(retryable: true)
+        )
+    }
+
+    func testMapGenericRejectionIsInvalidNote() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(outcome: .rejected(errorCode: -25, message: "missing inputs"), successTxId: "unused"),
+            MigrationTransferResult.invalidNote
+        )
+    }
+
+    func testMapExpiringSoonRejectionIsExpired() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(outcome: .rejected(errorCode: -26, message: "tx-expiring-soon"), successTxId: "unused"),
+            MigrationTransferResult.expired
+        )
+    }
+
+    func testMapExpiredRejectionIsCaseInsensitive() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(outcome: .rejected(errorCode: -1, message: "Transaction has EXPIRED"), successTxId: "unused"),
+            MigrationTransferResult.expired
+        )
+    }
+
+    func testMapSuccessCarriesProvidedTxId() {
+        XCTAssertEqual(
+            MigrationBroadcaster.map(outcome: .submitted, successTxId: "aabbccdd"),
+            MigrationTransferResult.success(txId: "aabbccdd")
+        )
+    }
+
+    // MARK: - Reschedule derivation
+
+    func testRescheduleDerivationReturnsNextPendingMidPlan() {
+        let schedule = Self.makeSchedule(count: 3)
+        let derived = OrchardMigration.nextPendingProposal(schedule: schedule, completedTransfers: 1)
+        XCTAssertEqual(derived, schedule.transfers[1])
+    }
+
+    func testRescheduleDerivationReturnsNilWhenPlanComplete() {
+        let schedule = Self.makeSchedule(count: 3)
+        XCTAssertNil(OrchardMigration.nextPendingProposal(schedule: schedule, completedTransfers: 3))
+    }
+
+    func testRescheduleDerivationReturnsNilForEmptyCache() {
+        XCTAssertNil(OrchardMigration.nextPendingProposal(schedule: nil, completedTransfers: 0))
+        XCTAssertNil(OrchardMigration.nextPendingProposal(schedule: Self.makeSchedule(count: 0), completedTransfers: 0))
+    }
+
+    // MARK: - Helpers
+
+    private func makeGate(account: AccountUUID, clock: TestClock) -> MigrationSyncGate {
+        MigrationSyncGate(
+            directory: testGeneralStorageDirectory,
+            accountUUID: account,
+            bufferDuration: buffer,
+            // A long tick keeps the background re-evaluation out of these deterministic assertions.
+            tickInterval: 3600,
+            now: { clock.now },
+            overdueProvider: { false },
+            logger: logger
+        )
+    }
+
+    private func makeCache(account: AccountUUID) -> MigrationScheduleCache {
+        MigrationScheduleCache(
+            directory: testGeneralStorageDirectory,
+            accountUUID: account,
+            logger: logger
+        )
+    }
+
+    static func makeSchedule(count: Int) -> MigrationSchedule {
+        let transfers = (0..<count).map { index in
+            MigrationTransferProposal(
+                id: "transfer-\(index)",
+                amount: Zatoshi(Int64((index + 1) * 100_000)),
+                anchorHeight: 2_000_000 + index,
+                nextExecutableAfterHeight: 2_000_100 + index,
+                expiryHeight: 2_010_000 + index
+            )
+        }
+        return MigrationSchedule(transfers: transfers, estimatedDurationHours: count * 6)
+    }
+}
+
+/// A mutable clock for injecting deterministic time into `MigrationSyncGate` under test.
+private final class TestClock: @unchecked Sendable {
+    var now: Date
+
+    init(_ now: Date) {
+        self.now = now
+    }
+}
