@@ -7,6 +7,26 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 # Unreleased
 
 ## Added
+- Orchard→Ironwood pool-migration engine: the `zcash_pool_migration` crate is bound through 22 new
+  `zcashlc_migration_*` FFI functions and exposed as the standalone public actor `OrchardMigration` —
+  deliberately independent of `Synchronizer`, so broadcast sessions can run without a synchronizer
+  (sync and broadcast must never share a session). The surface covers the migration state machine and
+  progress, note-split propose/sign/submit, gradual (randomized-cadence) and immediate schedule
+  proposal, one-confirmation `signAndStoreMigrationSchedule`, height-gated background delivery
+  (`executeNextPendingTransfer`), overdue/invalid detection with restart/refresh recovery, the
+  sub-1-ZEC residual opt-in, and an external-signer (PCZT) path for hardware wallets
+  (`createUnsignedNoteSplitPCZT` / `storeSignedNoteSplitPCZT` / `createUnsignedTransferPCZTs` /
+  `storeSignedSchedulePCZTs`). Migration broadcasts run over a dedicated Tor runtime (own state
+  directory `<torDir>/migration_tor`, fresh isolated circuit per submission, independent of the
+  global `tor(enabled:)` toggle) with fail-closed semantics — Tor requested but unavailable throws
+  `ZcashError.migrationTorUnavailable`, never a silent clearnet fallback — to exactly one submission
+  endpoint per attempt (`MigrationNetworkPrivacyOptions`; `nil` endpoint means the configured
+  default), with no multi-endpoint fan-out and no post-broadcast txid polling: confirmation comes
+  from block scanning alone. The SDK also owns the 10-minute broadcast→sync privacy gate
+  (`isSyncBlocked()` / `syncBlockedStream`, persisted per account,
+  `OrchardMigration.privacySyncBufferDuration`). `ZcashRustBackend.ironwoodActivationHeight(networkType:)`
+  exposes the NU6.3 activation height so hosts can stop hardcoding it. New error codes
+  ZRUST0098–ZRUST0108 and ZRUST0111–ZRUST0122.
 - Ironwood (NU6.3) receive/sync readiness. The lightwalletd protocol gains the Ironwood fields
   (`CompactTx.ironwoodActions`, `ChainMetadata.ironwoodCommitmentTreeSize`, `TreeState.ironwoodTree`,
   `ShieldedProtocol.ironwood`); `UpdateSubtreeRootsAction` fetches and stores Ironwood subtree roots
@@ -33,9 +53,11 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of silently opening a wallet the seed cannot spend from. See `MIGRATING.md`.
 
 ## Changed
-- The Rust core builds against `zcash/librustzcash` main (Ironwood is merged and ungated upstream),
-  pinned via `[patch.crates-io]` until the 0.24-era crates.io release; `orchard` 0.15.0 and
-  `shardtree` 0.7.0 resolve from crates.io.
+- The Rust core builds against the `michal/ironwood-migration` line of `zcash/librustzcash`
+  (its base of main plus the cherry-picked Ironwood historical note selector, carrying the
+  unreleased `zcash_pool_migration` crate), pinned via `[patch.crates-io]` until the 0.24-era
+  crates.io release; `orchard` 0.15.0 and `shardtree` 0.7.0 resolve from crates.io. The pin
+  returns to a main rev in one move once the migration crate lands upstream.
 - Voting rides upstream `zcash_voting` (a pinned rev of its repository's main, aligned to the same
   librustzcash rev and orchard 0.15; the published 0.11 release pins `orchard ^0.14` and cannot
   coexist with the Ironwood graph) with **real implementations across the FFI**. Behavioral changes
