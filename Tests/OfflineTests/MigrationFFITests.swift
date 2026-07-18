@@ -317,7 +317,6 @@ final class MigrationFFITests: XCTestCase {
         let migration = OrchardMigration(
             welding: rustBackend,
             accountUUID: account,
-            defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
             broadcaster: broadcaster,
             syncGate: MigrationSyncGate(
                 directory: storageDirectory,
@@ -330,7 +329,12 @@ final class MigrationFFITests: XCTestCase {
             logger: logger
         )
 
-        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+        let result = try await migration.executeNextPendingTransfer(
+            options: MigrationNetworkPrivacyOptions(
+                useTor: false,
+                submissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067)
+            )
+        )
         XCTAssertNil(result)
         XCTAssertEqual(broadcaster.receivedCalls.count, 0)
 
@@ -385,7 +389,6 @@ final class MigrationFFITests: XCTestCase {
                 accountUUID: AccountUUID(id: [UInt8](repeating: 9, count: 16)),
                 torDirURL: storageDirectory.appendingPathComponent("tor", isDirectory: true),
                 generalStorageURL: storageDirectory,
-                defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
                 loggingPolicy: .noLogging
             )
         )

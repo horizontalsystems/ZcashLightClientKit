@@ -588,27 +588,6 @@ final class MigrationLogicTests: ZcashTestCase {
         }
     }
 
-    // MARK: - Endpoint resolution
-
-    func testResolveEndpointFallsBackToDefaultWhenUnset() {
-        let defaultEndpoint = LightWalletEndpoint(address: "default.example", port: 9067)
-        let options = MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: nil)
-
-        let resolved = MigrationBroadcaster.resolveEndpoint(options: options, default: defaultEndpoint)
-
-        XCTAssertEqual(resolved, defaultEndpoint)
-    }
-
-    func testResolveEndpointPrefersOverrideWhenSet() {
-        let defaultEndpoint = LightWalletEndpoint(address: "default.example", port: 9067)
-        let override = LightWalletEndpoint(address: "override.example", port: 443)
-        let options = MigrationNetworkPrivacyOptions(useTor: true, submissionEndpoint: override)
-
-        let resolved = MigrationBroadcaster.resolveEndpoint(options: options, default: defaultEndpoint)
-
-        XCTAssertEqual(resolved, override)
-    }
-
     // MARK: - Result mapping table
 
     func testMapTransportErrorIsRetryableNetworkError() {
@@ -787,14 +766,18 @@ final class MigrationLogicTests: ZcashTestCase {
         let migration = OrchardMigration(
             welding: welding,
             accountUUID: accountA,
-            defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
             broadcaster: fakeBroadcaster,
             syncGate: gate,
             logger: logger
         )
 
         do {
-            _ = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: true))
+            _ = try await migration.executeNextPendingTransfer(
+                options: MigrationNetworkPrivacyOptions(
+                    useTor: true,
+                    submissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067)
+                )
+            )
             XCTFail("Expected migrationTorUnavailable to be thrown")
         } catch ZcashError.migrationTorUnavailable {
             // expected
@@ -828,7 +811,6 @@ final class MigrationLogicTests: ZcashTestCase {
         OrchardMigration(
             welding: welding,
             accountUUID: account,
-            defaultSubmissionEndpoint: LightWalletEndpoint(address: "default.example", port: 9067),
             broadcaster: ScriptedBroadcaster(script: .throwing(ZcashError.migrationTorUnavailable)),
             syncGate: makeGate(account: account, clock: TestClock(referenceDate)),
             logger: logger

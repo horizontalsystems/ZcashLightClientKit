@@ -98,15 +98,6 @@ actor MigrationBroadcaster: MigrationBroadcasting {
         self.torClientFactory = torClientFactory
     }
 
-    /// Resolves the endpoint for an attempt: the per-call override when set, otherwise the configured
-    /// default. Pure, so it is unit-tested directly.
-    static func resolveEndpoint(
-        options: MigrationNetworkPrivacyOptions,
-        default defaultEndpoint: LightWalletEndpoint
-    ) -> LightWalletEndpoint {
-        options.submissionEndpoint ?? defaultEndpoint
-    }
-
     /// The zcashd `sendrawtransaction` RPC error code for a transaction the node already knows
     /// (`RPC_VERIFY_ALREADY_IN_CHAIN` / `RPC_TRANSACTION_ALREADY_IN_CHAIN`, "transaction already in
     /// block chain"). lightwalletd forwards zcashd's submit error codes verbatim, so this code on a

@@ -80,7 +80,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let result = try await migration.submitNoteSplit(
             proposal: proposal,
             usk: usk,
-            options: MigrationNetworkPrivacyOptions(useTor: false)
+            options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint)
         )
 
         XCTAssertEqual(result, MigrationTransferResult.success(txId: prepared.txid.toHexStringTxId()))
@@ -106,7 +106,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let result = try await migration.submitNoteSplit(
             proposal: proposal,
             usk: usk,
-            options: MigrationNetworkPrivacyOptions(useTor: false)
+            options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint)
         )
 
         XCTAssertEqual(result, MigrationTransferResult.networkError(retryable: true))
@@ -134,7 +134,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
             _ = try await migration.submitNoteSplit(
                 proposal: proposal,
                 usk: usk,
-                options: MigrationNetworkPrivacyOptions(useTor: true)
+                options: MigrationNetworkPrivacyOptions(useTor: true, submissionEndpoint: defaultEndpoint)
             )
             XCTFail("Expected migrationTorUnavailable to be thrown")
         } catch ZcashError.migrationTorUnavailable {
@@ -155,7 +155,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let broadcaster = ScriptedBroadcaster(script: .throwing(StubEngineError()))
         let migration = makeMigration(broadcaster: broadcaster)
 
-        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
 
         XCTAssertNil(result)
         XCTAssertEqual(broadcaster.receivedCalls.count, 0)
@@ -171,7 +171,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
         let migration = makeMigration(broadcaster: broadcaster)
 
-        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
 
         XCTAssertEqual(result, MigrationTransferResult.success(txId: prepared.txid.toHexStringTxId()))
         XCTAssertEqual(
@@ -191,7 +191,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let broadcaster = ScriptedBroadcaster(script: .outcome(.rejected(errorCode: -25, message: "missing inputs")))
         let migration = makeMigration(broadcaster: broadcaster)
 
-        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
 
         XCTAssertEqual(result, MigrationTransferResult.invalidNote)
         XCTAssertEqual(
@@ -210,7 +210,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let broadcaster = ScriptedBroadcaster(script: .outcome(.rejected(errorCode: -26, message: "tx-expiring-soon")))
         let migration = makeMigration(broadcaster: broadcaster)
 
-        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
 
         XCTAssertEqual(result, MigrationTransferResult.expired)
         XCTAssertEqual(
@@ -264,7 +264,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
         let migration = makeMigration(broadcaster: broadcaster)
 
-        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
 
         XCTAssertEqual(result, MigrationTransferResult.success(txId: expectedDisplayTxId))
         XCTAssertEqual(
@@ -288,7 +288,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let migration = makeMigration(broadcaster: broadcaster)
 
         do {
-            _ = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+            _ = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
             XCTFail("Expected migrationRecordFailedAfterBroadcast to be thrown")
         } catch ZcashError.migrationRecordFailedAfterBroadcast {
             // expected
@@ -313,7 +313,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
             _ = try await migration.submitNoteSplit(
                 proposal: proposal,
                 usk: usk,
-                options: MigrationNetworkPrivacyOptions(useTor: false)
+                options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint)
             )
             XCTFail("Expected migrationRecordFailedAfterBroadcast to be thrown")
         } catch ZcashError.migrationRecordFailedAfterBroadcast {
@@ -337,7 +337,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let migration = makeMigration(broadcaster: broadcaster)
 
         do {
-            _ = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+            _ = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
             XCTFail("Expected the raw record error to be rethrown")
         } catch is StubEngineError {
             // expected
@@ -366,7 +366,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
         let broadcaster = GatedBroadcaster(outcome: MigrationBroadcastOutcome.submitted)
         let migration = makeMigration(broadcaster: broadcaster)
-        let options = MigrationNetworkPrivacyOptions(useTor: false)
+        let options = MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint)
 
         let first = Task {
             try await migration.executeNextPendingTransfer(options: options)
@@ -419,14 +419,14 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let migration = makeMigration(broadcaster: broadcaster)
 
         let transferCall = Task {
-            try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+            try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
         }
         await broadcaster.awaitBroadcastsStarted(1)
         let splitCall = Task {
             try await migration.submitNoteSplit(
                 proposal: proposal,
                 usk: self.usk,
-                options: MigrationNetworkPrivacyOptions(useTor: false)
+                options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint)
             )
         }
         // Scheduling aid only, as in the sibling test above.
@@ -470,7 +470,7 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         let stored = try await migration.storeSignedNoteSplitPCZT(Data([0x09]))
         XCTAssertEqual(stored, prepTransfer)
 
-        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false, submissionEndpoint: defaultEndpoint))
 
         XCTAssertEqual(result, MigrationTransferResult.success(txId: prepTransfer.txid.toHexStringTxId()))
         XCTAssertEqual(welding.migrationRecordTransferResultTransferIdResultForReceivedArguments?.transferId, prepTransfer.id)
@@ -501,7 +501,6 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         OrchardMigration(
             welding: welding,
             accountUUID: accountA,
-            defaultSubmissionEndpoint: defaultEndpoint,
             broadcaster: broadcaster,
             syncGate: gate,
             logger: logger

@@ -20,12 +20,15 @@ public struct MigrationNetworkPrivacyOptions: Equatable {
     /// connection (see ``MigrationBroadcaster``).
     public let useTor: Bool
 
-    /// The endpoint to submit to, overriding the migration's configured default when non-`nil`. A
-    /// typed endpoint (an iOS-specific choice; the Android SDK passes a `host:port` string).
-    public let submissionEndpoint: LightWalletEndpoint?
+    /// The endpoint this broadcast is submitted to. The app picks the submission server explicitly
+    /// for every migration transfer; the SDK never supplies a default. Per the migration privacy
+    /// spec this should differ from the wallet's ordinary sync server, so a migration broadcast is
+    /// not correlated with the wallet's sync traffic. A typed endpoint (an iOS-specific choice; the
+    /// Android SDK passes a `host:port` string).
+    public let submissionEndpoint: LightWalletEndpoint
 
     /// Creates network-privacy options.
-    public init(useTor: Bool, submissionEndpoint: LightWalletEndpoint? = nil) {
+    public init(useTor: Bool, submissionEndpoint: LightWalletEndpoint) {
         self.useTor = useTor
         self.submissionEndpoint = submissionEndpoint
     }
@@ -79,9 +82,6 @@ public actor OrchardMigration {
         public let torDirURL: URL
         /// Directory for the SDK's general storage; the per-account sync-gate file lives here.
         public let generalStorageURL: URL
-        /// The default endpoint migration transfers are submitted to when
-        /// ``MigrationNetworkPrivacyOptions/submissionEndpoint`` is not set.
-        public let defaultSubmissionEndpoint: LightWalletEndpoint
         /// The logging policy, mirroring ``Initializer``'s.
         public let loggingPolicy: Initializer.LoggingPolicy
 
@@ -96,7 +96,6 @@ public actor OrchardMigration {
         ///   - accountUUID: the account this migration is bound to.
         ///   - torDirURL: the main Tor directory.
         ///   - generalStorageURL: directory for the per-account sync-gate file.
-        ///   - defaultSubmissionEndpoint: default submission endpoint.
         ///   - loggingPolicy: the logging policy.
         public init(
             dataDbURL: URL,
@@ -107,7 +106,6 @@ public actor OrchardMigration {
             accountUUID: AccountUUID,
             torDirURL: URL,
             generalStorageURL: URL,
-            defaultSubmissionEndpoint: LightWalletEndpoint,
             loggingPolicy: Initializer.LoggingPolicy = Initializer.LoggingPolicy.default(.debug)
         ) {
             self.dataDbURL = dataDbURL
@@ -118,7 +116,6 @@ public actor OrchardMigration {
             self.accountUUID = accountUUID
             self.torDirURL = torDirURL
             self.generalStorageURL = generalStorageURL
-            self.defaultSubmissionEndpoint = defaultSubmissionEndpoint
             self.loggingPolicy = loggingPolicy
         }
     }
@@ -140,7 +137,6 @@ public actor OrchardMigration {
 
     private let welding: ZcashRustBackendWelding
     private let accountUUID: AccountUUID
-    private let defaultSubmissionEndpoint: LightWalletEndpoint
     private let broadcaster: any MigrationBroadcasting
     private let syncGate: MigrationSyncGate
     private let logger: Logger
@@ -195,7 +191,6 @@ public actor OrchardMigration {
 
         self.welding = welding
         self.accountUUID = accountUUID
-        self.defaultSubmissionEndpoint = config.defaultSubmissionEndpoint
         self.logger = logger
         self.broadcaster = MigrationBroadcaster(torDirURL: config.torDirURL, logger: logger)
         self.syncGate = MigrationSyncGate(
@@ -215,14 +210,12 @@ public actor OrchardMigration {
     init(
         welding: ZcashRustBackendWelding,
         accountUUID: AccountUUID,
-        defaultSubmissionEndpoint: LightWalletEndpoint,
         broadcaster: any MigrationBroadcasting,
         syncGate: MigrationSyncGate,
         logger: Logger
     ) {
         self.welding = welding
         self.accountUUID = accountUUID
-        self.defaultSubmissionEndpoint = defaultSubmissionEndpoint
         self.broadcaster = broadcaster
         self.syncGate = syncGate
         self.logger = logger
@@ -522,10 +515,9 @@ public actor OrchardMigration {
         options: MigrationNetworkPrivacyOptions
     ) async throws -> MigrationTransferResult {
         let rawTransaction = try await welding.migrationExtractBroadcastTx(pczt: prepared.pczt, for: accountUUID)
-        let endpoint = MigrationBroadcaster.resolveEndpoint(options: options, default: defaultSubmissionEndpoint)
         let outcome = try await broadcaster.broadcast(
             rawTransaction: rawTransaction,
-            to: endpoint,
+            to: options.submissionEndpoint,
             useTor: options.useTor
         )
         let result = MigrationBroadcaster.map(outcome: outcome, successTxId: prepared.txid.toHexStringTxId())
