@@ -137,6 +137,98 @@ final class MigrationLogicTests: ZcashTestCase {
         XCTAssertEqual(received, [false, true])
     }
 
+    // MARK: - Tor client bootstrap caching
+
+    /// Reproduces finding 8 directly: two concurrent `useTor` bootstraps must await the SAME cached
+    /// `Task` rather than each racing an independent `TorClient` construction against the shared
+    /// `migration_tor` directory. A gated factory pins it deterministically: held suspended until
+    /// both callers have reached `dedicatedTorClient()`, then released once -- if the cache were
+    /// bypassed, the second caller would have driven a second, independent factory invocation
+    /// before the first could even resolve. Drives the internal `dedicatedTorClient()` seam directly
+    /// (rather than the full `broadcast()`) so this stays an offline test: once the factory resolves
+    /// successfully, a real `TorClient` would need actual FFI/network I/O for anything beyond this
+    /// bootstrap step.
+    func testConcurrentTorBootstrapsShareASingleFactoryInvocation() async throws {
+        let factory = GatedTorClientFactory()
+        let broadcaster = MigrationBroadcaster(
+            torDirURL: testGeneralStorageDirectory,
+            logger: logger,
+            torClientFactory: factory.make
+        )
+
+        let first = Task { try await broadcaster.dedicatedTorClient() }
+        await factory.awaitCallsStarted(1)
+        let second = Task { try await broadcaster.dedicatedTorClient() }
+        // Scheduling aid only (correctness must not depend on it): give the second caller ample
+        // opportunity to reach the actor while the first bootstrap is still in flight.
+        for _ in 0..<50 {
+            await Task.yield()
+        }
+        await factory.resolve()
+
+        _ = try await first.value
+        _ = try await second.value
+
+        let callCount = await factory.callCount
+        XCTAssertEqual(callCount, 1, "two concurrent useTor bootstraps must await the same cached Task")
+    }
+
+    /// The failure half: a bootstrap failure is observed by every concurrent caller of that SAME
+    /// attempt -- both throw `migrationTorUnavailable`, driven through the public `broadcast` entry
+    /// point so the fail-closed wrapping is exercised too -- but clears the cache so a LATER,
+    /// non-concurrent broadcast retries with a fresh bootstrap instead of replaying the same cached
+    /// failure forever.
+    func testTorBootstrapFailureIsSharedByConcurrentCallersThenClearsForALaterRetry() async throws {
+        let factory = GatedTorClientFactory()
+        let broadcaster = MigrationBroadcaster(
+            torDirURL: testGeneralStorageDirectory,
+            logger: logger,
+            torClientFactory: factory.make
+        )
+        let endpoint = LightWalletEndpoint(address: "default.example", port: 9067)
+
+        let first = Task {
+            try await broadcaster.broadcast(rawTransaction: Data([0x01]), to: endpoint, useTor: true)
+        }
+        await factory.awaitCallsStarted(1)
+        let second = Task {
+            try await broadcaster.broadcast(rawTransaction: Data([0x02]), to: endpoint, useTor: true)
+        }
+        for _ in 0..<50 {
+            await Task.yield()
+        }
+        await factory.resolve(throwing: StubTorBootstrapError())
+
+        await assertThrowsMigrationTorUnavailable(first)
+        await assertThrowsMigrationTorUnavailable(second)
+
+        let callCountAfterFailure = await factory.callCount
+        XCTAssertEqual(callCountAfterFailure, 1, "the failing bootstrap must be shared by both concurrent callers")
+
+        do {
+            _ = try await broadcaster.broadcast(rawTransaction: Data([0x03]), to: endpoint, useTor: true)
+            XCTFail("Expected migrationTorUnavailable to be thrown")
+        } catch ZcashError.migrationTorUnavailable {
+            // expected
+        } catch {
+            XCTFail("Expected migrationTorUnavailable but got \(error)")
+        }
+
+        let callCountAfterRetry = await factory.callCount
+        XCTAssertEqual(callCountAfterRetry, 2, "a later broadcast must retry with a fresh bootstrap, not replay the cached failure")
+    }
+
+    private func assertThrowsMigrationTorUnavailable(_ task: Task<MigrationBroadcastOutcome, Error>) async {
+        do {
+            _ = try await task.value
+            XCTFail("Expected migrationTorUnavailable to be thrown")
+        } catch ZcashError.migrationTorUnavailable {
+            // expected
+        } catch {
+            XCTFail("Expected migrationTorUnavailable but got \(error)")
+        }
+    }
+
     // MARK: - Endpoint resolution
 
     func testResolveEndpointFallsBackToDefaultWhenUnset() {
@@ -468,5 +560,70 @@ private final class FailClosedBroadcaster: MigrationBroadcasting {
     ) async throws -> MigrationBroadcastOutcome {
         broadcastCallCount += 1
         throw ZcashError.migrationTorUnavailable
+    }
+}
+
+/// A generic, non-`ZcashError` failure for stubbing a `GatedTorClientFactory` bootstrap failure --
+/// mirrors `OrchardMigrationCompositionTests.StubEngineError` (file-scoped there, so duplicated here
+/// rather than shared).
+private struct StubTorBootstrapError: Error {}
+
+/// A controllable test double for `MigrationBroadcaster`'s injectable Tor-client factory seam
+/// (finding 8's fix): each call increments `callCount` and suspends until `resolve()` releases
+/// every call suspended so far, then either returns a fresh, FFI-untouched `TorClient` or throws
+/// the resolved error. Mirrors `OrchardMigrationCompositionTests.GatedBroadcaster`'s
+/// started/threshold pattern so two concurrent bootstraps can be pinned deterministically -- no
+/// `Task.sleep`, no polling.
+private actor GatedTorClientFactory {
+    private(set) var callCount = 0
+    private var isOpen = false
+    private var errorToThrow: Error?
+    private var pendingContinuations: [CheckedContinuation<Void, Never>] = []
+    private var startObservers: [(threshold: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    /// The injectable factory closure itself: `MigrationBroadcaster` calls this in place of its
+    /// default `bootstrapTorClient(migrationTorDir:)`.
+    func make(_ directory: URL) async throws -> TorClient {
+        callCount += 1
+        notifyStartObservers()
+        if !isOpen {
+            await withCheckedContinuation { continuation in
+                pendingContinuations.append(continuation)
+            }
+        }
+        if let errorToThrow {
+            throw errorToThrow
+        }
+        // A bare `TorClient` never touches the FFI/Arti runtime until an operation is invoked on
+        // it (`resolveRuntime()` is fully lazy) -- safe to construct in an offline test.
+        return TorClient(torDir: directory)
+    }
+
+    /// Returns once at least `count` calls to `make` have started (immediately if they already have).
+    func awaitCallsStarted(_ count: Int) async {
+        if callCount >= count { return }
+        await withCheckedContinuation { continuation in
+            startObservers.append((threshold: count, continuation: continuation))
+        }
+    }
+
+    /// Releases every call suspended so far -- and every future one -- with `error` if given, else a
+    /// fresh `TorClient`.
+    func resolve(throwing error: Error? = nil) {
+        errorToThrow = error
+        isOpen = true
+        let pending = pendingContinuations
+        pendingContinuations = []
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    private func notifyStartObservers() {
+        let ready = startObservers.filter { $0.threshold <= callCount }
+        startObservers.removeAll { $0.threshold <= callCount }
+        for observer in ready {
+            observer.continuation.resume()
+        }
     }
 }

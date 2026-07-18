@@ -43,7 +43,8 @@ protocol MigrationBroadcasting {
 ///
 /// - **Tor (`useTor == true`)** is *fail-closed*. It uses its own dedicated ``TorClient`` in its own
 ///   on-disk directory (independent of the app's main Tor toggle and the synchronizer's Tor client),
-///   built lazily and cached. If that runtime cannot be created/bootstrapped, or the isolated
+///   built lazily and cached as a single bootstrap `Task` shared by every concurrent caller (see
+///   `dedicatedTorClient()`). If that runtime cannot be created/bootstrapped, or the isolated
 ///   connection cannot be opened *before* the submit RPC is attempted, it throws
 ///   ``ZcashError/migrationTorUnavailable`` and broadcasts nothing — it never falls back to a direct
 ///   connection. (This is a deliberate divergence from the Android SDK, which silently falls back.)
@@ -56,9 +57,15 @@ protocol MigrationBroadcasting {
 actor MigrationBroadcaster: MigrationBroadcasting {
     private let torDirURL: URL
     private let logger: Logger
+    private let torClientFactory: @Sendable (URL) async throws -> TorClient
 
-    /// The dedicated Tor client, built on the first `useTor` broadcast and cached thereafter.
-    private var torClient: TorClient?
+    /// The dedicated Tor client's bootstrap, cached as a `Task` on the first `useTor` broadcast so
+    /// concurrent broadcasts await the exact SAME bootstrap attempt rather than each racing its own
+    /// ``TorClient`` construction against the shared `migration_tor` directory (finding 8). `nil`
+    /// before the first attempt, and again after a failed attempt clears it (see
+    /// ``dedicatedTorClient()``) so the next broadcast retries with a fresh bootstrap instead of
+    /// replaying the same cached failure forever.
+    private var torClientTask: Task<TorClient, Error>?
 
     /// Creates a broadcaster.
     ///
@@ -66,9 +73,29 @@ actor MigrationBroadcaster: MigrationBroadcasting {
     ///   - torDirURL: the main Tor directory; the dedicated migration Tor client is provisioned in
     ///     its `migration_tor` subdirectory.
     ///   - logger: injected logger.
+    ///
+    /// - Note: The `migration_tor` subdirectory is deliberately shared across every account's
+    ///   ``OrchardMigration``/``MigrationBroadcaster`` in the process, not provisioned per account:
+    ///   its contents are account-independent Arti state (circuits, guards, cached consensus
+    ///   documents), so sharing the directory is safe. ``torClientTask`` additionally removes the
+    ///   duplicate-bootstrap race within a single broadcaster: concurrent `useTor` broadcasts on one
+    ///   instance bootstrap the shared directory at most once (see ``dedicatedTorClient()``).
     init(torDirURL: URL, logger: Logger) {
+        self.init(torDirURL: torDirURL, logger: logger, torClientFactory: MigrationBroadcaster.bootstrapTorClient)
+    }
+
+    /// Injecting initializer for tests: substitutes the Tor-client factory ``dedicatedTorClient()``
+    /// caches, so the bootstrap single-flight/clear-on-failure behavior can be pinned deterministically
+    /// without a real Arti runtime. Production always goes through the default
+    /// (``bootstrapTorClient(migrationTorDir:)``) via ``init(torDirURL:logger:)``.
+    init(
+        torDirURL: URL,
+        logger: Logger,
+        torClientFactory: @escaping @Sendable (URL) async throws -> TorClient
+    ) {
         self.torDirURL = torDirURL
         self.logger = logger
+        self.torClientFactory = torClientFactory
     }
 
     /// Resolves the endpoint for an attempt: the per-call override when set, otherwise the configured
@@ -149,6 +176,44 @@ actor MigrationBroadcaster: MigrationBroadcasting {
         }
     }
 
+    /// Resolves the dedicated migration Tor client: bootstraps it on the first call, and reuses the
+    /// same cached ``Task`` for every subsequent call -- including calls that arrive concurrently
+    /// with an in-flight bootstrap, which await that SAME task instead of starting a second one.
+    ///
+    /// Fail-closed per call, recoverable across calls: when the cached task fails, THIS call (the one
+    /// that created the cache entry) clears it before rethrowing -- see the inline comment for why
+    /// only the creator is responsible for the clear. Every caller of that same failing attempt still
+    /// observes the failure (they all await the same task), but a broadcast call that arrives after
+    /// this one has returned retries with a fresh bootstrap rather than replaying the same cached
+    /// failure forever.
+    ///
+    /// Not `private`: exercised directly by tests pinning the caching behavior (finding 8) without
+    /// driving a real Tor connection through the full ``broadcast(rawTransaction:to:useTor:)``.
+    func dedicatedTorClient() async throws -> TorClient {
+        let migrationTorDir = torDirURL.appendingPathComponent("migration_tor", isDirectory: true)
+
+        if let torClientTask {
+            return try await torClientTask.value
+        }
+
+        let factory = torClientFactory
+        let task = Task {
+            try await factory(migrationTorDir)
+        }
+        torClientTask = task
+
+        do {
+            return try await task.value
+        } catch {
+            // This call is the one that created the cache entry (a concurrent joiner above only
+            // reads `torClientTask` and returns via its own `try await torClientTask.value`, without
+            // ever reaching this catch), so it alone clears it -- no race between this clear and a
+            // joiner's read of the now-stale value they already captured.
+            torClientTask = nil
+            throw error
+        }
+    }
+
     // MARK: - Private
 
     private func broadcastOverTor(
@@ -209,23 +274,17 @@ actor MigrationBroadcaster: MigrationBroadcasting {
         return MigrationBroadcastOutcome.rejected(errorCode: response.errorCode, message: response.errorMessage)
     }
 
-    private func dedicatedTorClient() async throws -> TorClient {
-        if let torClient {
-            return torClient
-        }
-
-        let migrationTorDir = torDirURL.appendingPathComponent("migration_tor", isDirectory: true)
-
+    /// Builds and bootstraps a fresh dedicated Tor client rooted at `migrationTorDir`. The default
+    /// ``torClientFactory``; bootstraps eagerly so a runtime failure surfaces here (fail-closed)
+    /// rather than mid-submit.
+    private static func bootstrapTorClient(migrationTorDir: URL) async throws -> TorClient {
         let fileManager = FileManager.default
         if !fileManager.fileExists(atPath: migrationTorDir.path) {
             try fileManager.createDirectory(at: migrationTorDir, withIntermediateDirectories: true)
         }
 
         let client = TorClient(torDir: migrationTorDir)
-        // Bootstrap eagerly so a runtime failure surfaces here (fail-closed) rather than mid-submit.
         try await client.prepare()
-
-        torClient = client
         return client
     }
 }
