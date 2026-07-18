@@ -353,9 +353,11 @@ actor OrchardMigration {
     /// can never re-broadcast the in-flight transfer, and typically returns nil once the in-flight
     /// flow has recorded. It never throws on contention.
     ///
-    /// - Important: This method must be called only in a session that does **not** also sync. The
-    ///   sync-XOR-broadcast contract is the caller's to honor; the SDK enforces only the 10-minute
-    ///   privacy gate (see ``isSyncBlocked()``), not the mutual exclusion itself.
+    /// - Important: This method must run only in a session that does **not** also sync. This actor
+    ///   does not check sync state itself; the `Synchronizer` surface in front of it adds an
+    ///   advisory point-in-time guard (``ZcashError/migrationBroadcastDuringSync``) plus the
+    ///   10-minute privacy gate (see ``isSyncBlocked()``) — neither is a hard mutual-exclusion
+    ///   lock, so hosts must still sequence sync and broadcast sessions.
     /// - Note: Immediately after ``storeSignedNoteSplitPCZT(_:)``, the engine treats the pending note
     ///   split as the next due transfer, so this method broadcasts that split first — it keeps
     ///   returning the split's prepared transfer until the split is reported broadcast, and only then

@@ -1195,9 +1195,10 @@ public class SDKSynchronizer: Synchronizer {
     //
     // Thin forwards to `migrationHost.migration(for:)`'s per-account `OrchardMigration` actor (or,
     // for the three wallet-scope gate members, to the host itself). The two members that can
-    // broadcast (`submitNoteSplit`, `executeNextPendingMigrationTransfer`) are guarded here: sync and
-    // migration broadcasts must never share a session, and unlike the actor's own doc says, that
-    // mutual exclusion IS enforced by the SDK on this side now, via `throwIfSyncingForMigrationBroadcast()`.
+    // broadcast (`submitNoteSplit`, `executeNextPendingMigrationTransfer`) are guarded here by
+    // `throwIfSyncingForMigrationBroadcast()` — an advisory point-in-time check, not a hard
+    // mutual-exclusion lock: sync and migration broadcasts must never share a session, and hosts
+    // still sequence sessions themselves.
 
     public func migrationState(accountUUID: AccountUUID) async throws -> MigrationState {
         try await migrationHost.migration(for: accountUUID).migrationState()

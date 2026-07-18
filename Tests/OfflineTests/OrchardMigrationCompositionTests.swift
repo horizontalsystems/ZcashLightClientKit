@@ -220,8 +220,8 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         XCTAssertNil(gate.currentResumeAt())
     }
 
-    /// Broadcaster single-endpoint discipline: exactly one call, to the resolved (override, not
-    /// default) endpoint.
+    /// Broadcaster single-endpoint discipline: exactly one call, to the options' required
+    /// submission endpoint.
     func testBroadcasterReceivesExactlyOneCallToTheResolvedEndpoint() async throws {
         let prepared = makePreparedTransfer(id: "transfer-1")
         welding.migrationNextDueTransferForReturnValue = prepared
