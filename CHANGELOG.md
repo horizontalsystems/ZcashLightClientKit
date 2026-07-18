@@ -7,24 +7,25 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 # Unreleased
 
 ## Added
-- Orchard→Ironwood pool-migration engine: the `zcash_pool_migration` crate is bound through 22 new
-  `zcashlc_migration_*` FFI functions and exposed as the standalone public actor `OrchardMigration` —
-  deliberately independent of `Synchronizer`, so broadcast sessions can run without a synchronizer
-  (sync and broadcast must never share a session). The surface covers the migration state machine and
-  progress, note-split propose/sign/submit, gradual (randomized-cadence) and immediate schedule
-  proposal, one-confirmation `signAndStoreMigrationSchedule`, height-gated background delivery
+- Orchard→Ironwood pool-migration engine: the `zcash_pool_migration` crate is bound through 21 new
+  `zcashlc_migration_*` FFI functions plus the `zcashlc_ironwood_activation_height` helper, and
+  exposed as the standalone public actor `OrchardMigration` — deliberately independent of
+  `Synchronizer`, so broadcast sessions can run without a synchronizer (sync and broadcast must
+  never share a session). The surface covers the migration state machine and progress, note-split
+  propose/sign/submit, gradual (randomized-cadence) and immediate schedule proposal,
+  one-confirmation `signAndStoreMigrationSchedule`, height-gated background delivery
   (`executeNextPendingTransfer`), overdue/invalid detection with restart/refresh recovery, the
   sub-1-ZEC residual opt-in, and an external-signer (PCZT) path for hardware wallets
   (`createUnsignedNoteSplitPCZT` / `storeSignedNoteSplitPCZT` / `createUnsignedTransferPCZTs` /
   `storeSignedSchedulePCZTs`). Migration broadcasts run over a dedicated Tor runtime (own state
   directory `<torDir>/migration_tor`, fresh isolated circuit per submission, independent of the
   global `tor(enabled:)` toggle) with fail-closed semantics — Tor requested but unavailable throws
-  `ZcashError.migrationTorUnavailable`, never a silent clearnet fallback — to exactly one submission
-  endpoint per attempt (`MigrationNetworkPrivacyOptions`; `nil` endpoint means the configured
-  default), with no multi-endpoint fan-out and no post-broadcast txid polling: confirmation comes
-  from block scanning alone. The SDK also owns the 10-minute broadcast→sync privacy gate
-  (`isSyncBlocked()` / `syncBlockedStream`, persisted per account,
-  `OrchardMigration.privacySyncBufferDuration`). `ZcashRustBackend.ironwoodActivationHeight(networkType:)`
+  `ZcashError.migrationTorUnavailable`, never a silent clearnet fallback — to exactly one
+  submission endpoint per attempt (`MigrationNetworkPrivacyOptions`; `nil` endpoint means the
+  configured default), with no multi-endpoint fan-out and no post-broadcast txid polling:
+  confirmation comes from block scanning alone. The SDK also owns the 10-minute broadcast→sync
+  privacy gate (`isSyncBlocked()` / `syncBlockedStream`, persisted per account,
+  `OrchardMigration.privacySyncBufferDuration`). `OrchardMigration.ironwoodActivationHeight(for:)`
   exposes the NU6.3 activation height so hosts can stop hardcoding it. New error codes
   ZRUST0098–ZRUST0108 and ZRUST0111–ZRUST0122.
 - Ironwood (NU6.3) receive/sync readiness. The lightwalletd protocol gains the Ironwood fields

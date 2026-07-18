@@ -612,8 +612,7 @@ enum ZcashErrorDefinition {
     /// Reserved for the T5 migration broadcaster/actor; not thrown by the welding layer itself.
     // sourcery: code="ZRUST0121"
     case migrationTorUnavailable
-    /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a
-    /// 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.
+    /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.
     // sourcery: code="ZRUST0122"
     case migrationInvalidTxId(_ txId: String)
 

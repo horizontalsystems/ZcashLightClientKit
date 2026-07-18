@@ -586,8 +586,7 @@ public enum ZcashError: Equatable, Error {
     /// Reserved for the T5 migration broadcaster/actor; not thrown by the welding layer itself.
     /// ZRUST0121
     case migrationTorUnavailable
-    /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a
-    /// 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.
+    /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.
     /// ZRUST0122
     case migrationInvalidTxId(_ txId: String)
     /// SQLite query failed when fetching all accounts from the database.
@@ -1030,7 +1029,7 @@ public enum ZcashError: Equatable, Error {
         case .rustMigrationCreateUnsignedTransferPczts: return "Error from rust layer when calling ZcashRustBackend.migrationCreateUnsignedTransferPczts"
         case .rustMigrationStoreSignedSchedulePczts: return "Error from rust layer when calling ZcashRustBackend.migrationStoreSignedSchedulePczts"
         case .migrationTorUnavailable: return "Tor was requested for a migration broadcast but could not be established."
-        case .migrationInvalidTxId: return "The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a"
+        case .migrationInvalidTxId: return "The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult."
         case .accountDAOGetAll: return "SQLite query failed when fetching all accounts from the database."
         case .accountDAOGetAllCantDecode: return "Fetched accounts from SQLite but can't decode them."
         case .accountDAOFindBy: return "SQLite query failed when seaching for accounts in the database."

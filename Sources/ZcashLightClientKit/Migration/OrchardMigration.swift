@@ -127,6 +127,17 @@ public actor OrchardMigration {
     /// the broadcast is not correlated with a fresh sync. A fixed production value.
     public static let privacySyncBufferDuration: TimeInterval = 600
 
+    /// The NU6.3 (Ironwood) activation height for `networkType`, or `nil` when NU6.3 is unset for
+    /// that network. Stateless — no database access, and safe to call before constructing an
+    /// ``OrchardMigration`` (e.g. to gate migration availability/UI on whether the chain has reached
+    /// activation).
+    ///
+    /// - Note: Also returns `nil` for a network id outside `{testnet, mainnet}` (e.g. `.regtest`),
+    ///   which has no fixed NU6.3 height; callers are expected to pass `.testnet`/`.mainnet`.
+    public static func ironwoodActivationHeight(for networkType: NetworkType) -> BlockHeight? {
+        ZcashRustBackend.ironwoodActivationHeight(networkType: networkType)
+    }
+
     private let welding: ZcashRustBackendWelding
     private let accountUUID: AccountUUID
     private let defaultSubmissionEndpoint: LightWalletEndpoint
@@ -210,6 +221,9 @@ public actor OrchardMigration {
     // MARK: - Note splitting
 
     /// Whether the account's Orchard notes must be split before migration.
+    ///
+    /// - Note: Requires at least one completed sync. On a wallet that has never completed a sync (no
+    ///   chain tip known) this throws rather than returning `false`.
     public func isNoteSplitNeeded() async throws -> Bool {
         try await welding.migrationIsNoteSplitNeeded(for: accountUUID)
     }
@@ -252,6 +266,9 @@ public actor OrchardMigration {
 
     /// The leftover Orchard balance a migration would not cross, when large enough to be worth
     /// offering the user a choice about; `nil` when there is no such residual.
+    ///
+    /// - Note: Requires at least one completed sync. On a wallet that has never completed a sync (no
+    ///   chain tip known) this throws rather than returning `nil`.
     public func residualAfterMigration() async throws -> Zatoshi? {
         try await welding.migrationResidualAfterMigration(for: accountUUID)
     }

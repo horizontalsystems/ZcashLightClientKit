@@ -416,7 +416,10 @@ protocol ZcashRustBackendWelding {
     func migrationProgress(for account: AccountUUID) async throws -> MigrationProgress?
 
     /// Whether the Orchard notes must be split before migration.
-    /// - Throws: `rustMigrationIsNoteSplitNeeded` if the rust layer returns an error.
+    ///
+    /// - Throws: `rustMigrationIsNoteSplitNeeded` if the rust layer returns an error. In particular,
+    ///   on a wallet that has never completed a sync (no chain tip known) this throws rather than
+    ///   returning `false`.
     func migrationIsNoteSplitNeeded(for account: AccountUUID) async throws -> Bool
 
     /// Whether any scheduled transfer is past its send height but not yet broadcast.
@@ -443,7 +446,10 @@ protocol ZcashRustBackendWelding {
 
     /// The leftover Orchard balance a migration would not cross, when it is large enough to be
     /// worth offering the user a choice about; `nil` when there is no such residual.
-    /// - Throws: `rustMigrationResidualAfterMigration` if the rust layer returns an error.
+    ///
+    /// - Throws: `rustMigrationResidualAfterMigration` if the rust layer returns an error. In
+    ///   particular, on a wallet that has never completed a sync (no chain tip known) this throws
+    ///   rather than returning `nil`.
     func migrationResidualAfterMigration(for account: AccountUUID) async throws -> Zatoshi?
 
     /// The full migration schedule for the spendable Orchard balance. When `includeResidual` is

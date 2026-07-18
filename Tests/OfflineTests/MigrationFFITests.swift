@@ -193,10 +193,15 @@ final class MigrationFFITests: XCTestCase {
 
     /// Verified against the pinned rust source directly: zcash_protocol 0.10.0 @ e0e1277
     /// (components/zcash_protocol/src/consensus.rs), `impl Parameters for MainNetwork` ->
-    /// `NetworkUpgrade::Nu6_3 => Some(BlockHeight(3_428_143))`.
+    /// `NetworkUpgrade::Nu6_3 => Some(BlockHeight(3_428_143))`. Also asserts the public
+    /// `OrchardMigration.ironwoodActivationHeight(for:)` accessor delegates to the same value, so
+    /// the public surface -- not just the internal backend -- is test-covered.
     func testIronwoodActivationHeightMainnet() throws {
         let height = try XCTUnwrap(ZcashRustBackend.ironwoodActivationHeight(networkType: .mainnet))
         XCTAssertEqual(height, 3_428_143)
+
+        let publicHeight = try XCTUnwrap(OrchardMigration.ironwoodActivationHeight(for: .mainnet))
+        XCTAssertEqual(publicHeight, height)
     }
 
     /// Verified against the pinned rust source directly: zcash_protocol 0.10.0 @ e0e1277

@@ -309,7 +309,7 @@ public enum ZcashErrorCode: String {
     case rustMigrationStoreSignedSchedulePczts = "ZRUST0120"
     /// Tor was requested for a migration broadcast but could not be established.
     case migrationTorUnavailable = "ZRUST0121"
-    /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a
+    /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.
     case migrationInvalidTxId = "ZRUST0122"
     /// SQLite query failed when fetching all accounts from the database.
     case accountDAOGetAll = "ZADAO0001"
