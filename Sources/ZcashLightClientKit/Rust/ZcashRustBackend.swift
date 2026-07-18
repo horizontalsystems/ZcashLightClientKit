@@ -79,7 +79,24 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
     let networkType: NetworkType
     let sdkFlags: SDKFlags
 
-    static var rustInitialized = false
+    /// Guards the one-time Rust initialization (`initializeRust(logLevel:)` / `zcashlc_init_on_load`)
+    /// against concurrent first construction. The underlying FFI call panics if invoked more than
+    /// once (tracing's `.init()` plus rayon's `build_global().expect`), and an unwind across the FFI
+    /// boundary aborts the process; a plain check-then-act on `rustInitialized` let two instances
+    /// racing to be first (e.g. `OrchardMigration`'s own backend and the synchronizer's, constructed
+    /// concurrently at launch -- see `Synchronizer/Dependencies.swift` and
+    /// `Migration/OrchardMigration.swift`'s `init(config:)`, both of which construct a
+    /// `ZcashRustBackend`) both observe "not yet initialized" and both call in.
+    ///
+    /// `OSAllocatedUnfairLock` (the user's stated global preference for new locking code) requires
+    /// iOS 16 / macOS 13; this package's `Package.swift` declares `.iOS(.v13)` / `.macOS(.v12)`, and
+    /// `OSAllocatedUnfairLock` does not typecheck against that deployment target (verified directly:
+    /// `swiftc -target arm64-apple-macos12.0 -typecheck` on a minimal use fails with "'OSAllocatedUnfairLock'
+    /// is only available in macOS 13.0 or newer"). Per that same preference's own stated fallback --
+    /// "below iOS 16, use NSLock" -- this uses `NSLock`, matching the plain-`NSLock` convention already
+    /// used elsewhere in this codebase (`Utils/DIContainer.swift`, `Utils/UsedAliasesChecker.swift`).
+    private static let rustInitLock = NSLock()
+    private static var rustInitialized = false
 
     /// Creates instance of `ZcashRustBackend`.
     /// - Parameters:
@@ -92,7 +109,8 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
     ///   - networkType: Network type to use.
     ///   - logLevel: this sets up whether the tracing system will dump logs onto the OSLogger system or not.
     ///     **Important note:** this will enable the tracing **for all instances** of ZcashRustBackend, not only for this one.
-    ///     This is ignored after the first ZcashRustBackend instance is created.
+    ///     This is ignored after the first ZcashRustBackend instance is created -- first caller wins the log
+    ///     level, even when two instances are constructed concurrently from different call sites.
     init(
         dbData: URL,
         fsBlockDbRoot: URL,
@@ -110,6 +128,8 @@ struct ZcashRustBackend: ZcashRustBackendWelding {
         self.keyDeriving = ZcashKeyDerivationBackend(networkType: networkType)
         self.sdkFlags = sdkFlags
 
+        Self.rustInitLock.lock()
+        defer { Self.rustInitLock.unlock() }
         if !Self.rustInitialized {
             Self.rustInitialized = true
             Self.initializeRust(logLevel: logLevel)
