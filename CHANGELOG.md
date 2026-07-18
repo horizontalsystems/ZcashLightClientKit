@@ -39,6 +39,14 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     result, and the call then throws the distinguishable
     `ZcashError.migrationRecordFailedAfterBroadcast` (ZRUST0124) — transient, since a later
     execution window self-heals via the duplicate-rejection→success mapping.
+  - `OrchardMigration` works on custom (regtest-style) networks without a prior `Initializer`:
+    building it registers the configured custom activation heights itself.
+  - Hardened per the adversarial review: the FFI last-error channel is cleared before every
+    sentinel read (stale errors can no longer surface as spurious throws elsewhere), one-time rust
+    initialization is race-free, sync-gate emissions are serialized behind a re-entrancy-safe
+    two-lock design, concurrent migration broadcasts share a single-flight Tor bootstrap, the
+    sync-gate ticker runs only while `syncBlockedStream` has subscribers, and the migration gate
+    state file is excluded from device backups.
 - Ironwood (NU6.3) receive/sync readiness. The lightwalletd protocol gains the Ironwood fields
   (`CompactTx.ironwoodActions`, `ChainMetadata.ironwoodCommitmentTreeSize`, `TreeState.ironwoodTree`,
   `ShieldedProtocol.ironwood`); `UpdateSubtreeRootsAction` fetches and stores Ironwood subtree roots
