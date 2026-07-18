@@ -240,6 +240,107 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         XCTAssertEqual(broadcaster.receivedCalls.first?.endpoint, overrideEndpoint)
     }
 
+    // MARK: - Broadcast single-flight
+
+    /// Pins the single-flight discipline of the broadcast flows: with one `executeNextPendingTransfer`
+    /// deliberately suspended inside its broadcast, a second concurrent call must not re-fetch and
+    /// re-broadcast the same bytes. It waits for the in-flight flow, then proceeds fresh — its own
+    /// due-transfer re-fetch runs after the record, returns nil, and the call returns nil.
+    /// Deterministic: the broadcaster suspends until the test opens it, and the welding vends the one
+    /// due transfer only until its result is recorded.
+    func testConcurrentExecuteNextPendingTransferBroadcastsExactlyOnce() async throws {
+        let prepared = makePreparedTransfer(id: "transfer-1")
+        welding.migrationNextDueTransferForClosure = { [welding] _ in
+            // The engine contract: the transfer stays "next due" until its result is recorded.
+            welding?.migrationRecordTransferResultTransferIdResultForCalled == true ? nil : prepared
+        }
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let broadcaster = GatedBroadcaster(outcome: MigrationBroadcastOutcome.submitted)
+        let migration = makeMigration(broadcaster: broadcaster)
+        let options = MigrationNetworkPrivacyOptions(useTor: false)
+
+        let first = Task {
+            try await migration.executeNextPendingTransfer(options: options)
+        }
+        // The first caller is provably suspended inside its broadcast before the second one starts.
+        await broadcaster.awaitBroadcastsStarted(1)
+        let second = Task {
+            try await migration.executeNextPendingTransfer(options: options)
+        }
+        // Scheduling aid only (correctness must not depend on it): give the second caller ample
+        // opportunity to reach the actor while the first broadcast is still in flight, so a missing
+        // single-flight guard reliably manifests as a second fetch/broadcast.
+        for _ in 0..<50 {
+            await Task.yield()
+        }
+        await broadcaster.open()
+
+        let firstResult = try await first.value
+        let secondResult = try await second.value
+
+        let broadcastsStarted = await broadcaster.startedCount
+        XCTAssertEqual(broadcastsStarted, 1, "the same due transfer must be broadcast exactly once")
+        XCTAssertEqual(firstResult, MigrationTransferResult.success(txId: prepared.txid.toHexStringTxId()))
+        XCTAssertNil(secondResult, "the concurrent caller must observe the recorded outcome and find nothing due")
+        XCTAssertEqual(welding.migrationNextDueTransferForCallsCount, 2, "the concurrent caller re-fetches after the in-flight flow finishes")
+        XCTAssertEqual(welding.migrationRecordTransferResultTransferIdResultForCallsCount, 1)
+    }
+
+    /// The single-flight discipline spans the different broadcast entry points: a `submitNoteSplit`
+    /// arriving while an `executeNextPendingTransfer` broadcast is in flight runs strictly after it —
+    /// its signing does not even start until the in-flight flow has recorded. Both flows then
+    /// broadcast their own (different) transactions.
+    func testSubmitNoteSplitWaitsForInFlightExecuteNextPendingTransfer() async throws {
+        let recorder = CompositionOrderRecorder()
+        let dueTransfer = makePreparedTransfer(id: "transfer-1")
+        let splitTransfer = makePreparedTransfer(id: "split-0")
+        let proposal = NoteSplitProposal(outputNotes: [Zatoshi(100_000)], fee: Zatoshi(5_000))
+        welding.migrationNextDueTransferForClosure = { [welding] _ in
+            welding?.migrationRecordTransferResultTransferIdResultForCalled == true ? nil : dueTransfer
+        }
+        welding.migrationSignNoteSplitProposalUskForClosure = { _, _, _ in
+            recorder.record("sign")
+            return splitTransfer
+        }
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { transferId, _, _ in
+            recorder.record("record:\(transferId)")
+        }
+        let broadcaster = GatedBroadcaster(outcome: MigrationBroadcastOutcome.submitted)
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        let transferCall = Task {
+            try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+        }
+        await broadcaster.awaitBroadcastsStarted(1)
+        let splitCall = Task {
+            try await migration.submitNoteSplit(
+                proposal: proposal,
+                usk: self.usk,
+                options: MigrationNetworkPrivacyOptions(useTor: false)
+            )
+        }
+        // Scheduling aid only, as in the sibling test above.
+        for _ in 0..<50 {
+            await Task.yield()
+        }
+        await broadcaster.open()
+
+        let transferResult = try await transferCall.value
+        let splitResult = try await splitCall.value
+
+        XCTAssertEqual(transferResult, MigrationTransferResult.success(txId: dueTransfer.txid.toHexStringTxId()))
+        XCTAssertEqual(splitResult, MigrationTransferResult.success(txId: splitTransfer.txid.toHexStringTxId()))
+        let broadcastsStarted = await broadcaster.startedCount
+        XCTAssertEqual(broadcastsStarted, 2, "each flow broadcasts its own transaction, strictly serialized")
+        XCTAssertEqual(
+            recorder.events,
+            ["record:transfer-1", "sign", "record:split-0"],
+            "the note split must not even sign until the in-flight transfer flow has recorded"
+        )
+    }
+
     // MARK: - Keystone flow
 
     /// Documents the engine's prep-first contract at the actor level: immediately after
@@ -370,6 +471,66 @@ private final class ScriptedBroadcaster: MigrationBroadcasting {
             return outcome
         case .throwing(let error):
             throw error
+        }
+    }
+}
+
+/// A ``MigrationBroadcasting`` fake with a test-controlled suspension: every `broadcast` call
+/// suspends until ``open()`` is called, giving single-flight tests a deterministic in-flight window.
+/// Starts are observable via ``awaitBroadcastsStarted(_:)``; once opened, suspended and future
+/// broadcasts complete immediately with the scripted outcome. An actor, because these tests
+/// deliberately call it from concurrent tasks.
+private actor GatedBroadcaster: MigrationBroadcasting {
+    private let outcome: MigrationBroadcastOutcome
+    private var isOpen = false
+    private(set) var startedCount = 0
+    private var pendingBroadcasts: [CheckedContinuation<Void, Never>] = []
+    private var startObservers: [(threshold: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    init(outcome: MigrationBroadcastOutcome) {
+        self.outcome = outcome
+    }
+
+    func broadcast(
+        rawTransaction: Data,
+        to endpoint: LightWalletEndpoint,
+        useTor: Bool
+    ) async throws -> MigrationBroadcastOutcome {
+        startedCount += 1
+        notifyStartObservers()
+        if !isOpen {
+            await withCheckedContinuation { continuation in
+                pendingBroadcasts.append(continuation)
+            }
+        }
+        return outcome
+    }
+
+    /// Returns once at least `count` broadcasts have started (immediately when they already have).
+    func awaitBroadcastsStarted(_ count: Int) async {
+        if startedCount >= count {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            startObservers.append((threshold: count, continuation: continuation))
+        }
+    }
+
+    /// Releases every suspended broadcast and lets all future ones complete immediately.
+    func open() {
+        isOpen = true
+        let pending = pendingBroadcasts
+        pendingBroadcasts = []
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    private func notifyStartObservers() {
+        let ready = startObservers.filter { $0.threshold <= startedCount }
+        startObservers.removeAll { $0.threshold <= startedCount }
+        for observer in ready {
+            observer.continuation.resume()
         }
     }
 }

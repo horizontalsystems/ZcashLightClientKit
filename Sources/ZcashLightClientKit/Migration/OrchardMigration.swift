@@ -145,6 +145,14 @@ public actor OrchardMigration {
     private let syncGate: MigrationSyncGate
     private let logger: Logger
 
+    /// Whether a broadcast-performing flow is currently in flight. Together with
+    /// `broadcastFlowWaiters`, this implements ``serializedBroadcastFlow(_:)``'s single-flight
+    /// discipline. Not a cache: it only ever describes the presently running call.
+    private var isBroadcastFlowInFlight = false
+
+    /// Callers waiting for the in-flight broadcast flow to finish, resumed in bulk when it does.
+    private var broadcastFlowWaiters: [CheckedContinuation<Void, Never>] = []
+
     /// Creates an `OrchardMigration` from `config`, building its own Rust backend, broadcaster, and
     /// sync gate.
     public init(config: Config) {
@@ -233,13 +241,19 @@ public actor OrchardMigration {
     /// rejection is *returned* as a ``MigrationTransferResult`` (and recorded first); only a
     /// pre-broadcast failure throws (a signing error, or ``ZcashError/migrationTorUnavailable`` when
     /// `options.useTor` is set and Tor cannot be established).
+    ///
+    /// Broadcast flows are single-flight on this actor: when another broadcast-performing call
+    /// (this method or ``executeNextPendingTransfer(options:)``) is in flight, this call first waits
+    /// for it to finish — it never broadcasts concurrently with it and never throws on contention.
     public func submitNoteSplit(
         proposal: NoteSplitProposal,
         usk: UnifiedSpendingKey,
         options: MigrationNetworkPrivacyOptions
     ) async throws -> MigrationTransferResult {
-        let prepared = try await welding.migrationSignNoteSplit(proposal: proposal, usk: usk, for: accountUUID)
-        return try await broadcastAndRecord(prepared: prepared, options: options)
+        try await serializedBroadcastFlow { () async throws -> MigrationTransferResult in
+            let prepared = try await welding.migrationSignNoteSplit(proposal: proposal, usk: usk, for: accountUUID)
+            return try await broadcastAndRecord(prepared: prepared, options: options)
+        }
     }
 
     // MARK: - Migration proposal
@@ -287,6 +301,12 @@ public actor OrchardMigration {
     /// result, and start the privacy buffer only on success. Transport/rejection outcomes are
     /// returned (recorded first); only pre-broadcast failures throw.
     ///
+    /// Broadcast flows are single-flight on this actor: when another broadcast-performing call
+    /// (this method or ``submitNoteSplit(proposal:usk:options:)``) is in flight, this call first
+    /// waits for it to finish and only then fetches the next due transfer — so a concurrent call
+    /// can never re-broadcast the in-flight transfer, and typically returns nil once the in-flight
+    /// flow has recorded. It never throws on contention.
+    ///
     /// - Important: This method must be called only in a session that does **not** also sync. The
     ///   sync-XOR-broadcast contract is the caller's to honor; the SDK enforces only the 10-minute
     ///   privacy gate (see ``isSyncBlocked()``), not the mutual exclusion itself.
@@ -295,10 +315,12 @@ public actor OrchardMigration {
     ///   returning the split's prepared transfer until the split is reported broadcast, and only then
     ///   advances to the scheduled transfers.
     public func executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions) async throws -> MigrationTransferResult? {
-        guard let prepared = try await welding.migrationNextDueTransfer(for: accountUUID) else {
-            return nil
+        try await serializedBroadcastFlow { () async throws -> MigrationTransferResult? in
+            guard let prepared = try await welding.migrationNextDueTransfer(for: accountUUID) else {
+                return nil
+            }
+            return try await broadcastAndRecord(prepared: prepared, options: options)
         }
-        return try await broadcastAndRecord(prepared: prepared, options: options)
     }
 
     // MARK: - Sync coordination
@@ -403,6 +425,39 @@ public actor OrchardMigration {
     }
 
     // MARK: - Private
+
+    /// Runs `flow` as the only broadcast-performing flow on this actor.
+    ///
+    /// The actor's methods are reentrant: the broadcast composition suspends at the welding hops and
+    /// for the whole broadcast (a Tor bootstrap can take seconds), while the engine keeps reporting
+    /// the same transfer as next-due until its result is recorded — so without this guard, a
+    /// concurrent `executeNextPendingTransfer`/`submitNoteSplit` could re-fetch and re-broadcast the
+    /// same bytes mid-flight. The serialization contract:
+    /// - A concurrent caller never throws on contention and is never dropped: it awaits the
+    ///   in-flight flow's completion (success or failure), then runs its own flow fresh, so its own
+    ///   due-transfer fetch observes the recorded outcome (typically nil, or the next transfer).
+    /// - Waiting is a suspension on a continuation that the finishing flow resumes exactly once —
+    ///   no busy-waiting, and no unstructured tasks.
+    /// - Cancelling a waiting caller never cancels the in-flight flow: the waiter holds no
+    ///   reference to it, and the waiter's own cancellation is observed only by its own flow once
+    ///   it proceeds.
+    private func serializedBroadcastFlow<T>(_ flow: () async throws -> T) async rethrows -> T {
+        while isBroadcastFlowInFlight {
+            await withCheckedContinuation { continuation in
+                broadcastFlowWaiters.append(continuation)
+            }
+        }
+        isBroadcastFlowInFlight = true
+        defer {
+            isBroadcastFlowInFlight = false
+            let waiters = broadcastFlowWaiters
+            broadcastFlowWaiters = []
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+        return try await flow()
+    }
 
     /// Shared broadcast/record composition for a prepared transfer: extract the broadcast bytes,
     /// broadcast once to the resolved endpoint, record the mapped result, and start the privacy
