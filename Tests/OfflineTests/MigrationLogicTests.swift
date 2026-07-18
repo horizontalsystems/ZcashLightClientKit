@@ -245,6 +245,75 @@ final class MigrationLogicTests: ZcashTestCase {
         XCTAssertEqual(received, [false, true])
     }
 
+    // MARK: - Lock split regression (deadlock on synchronous cancel during publish)
+
+    /// Regression for the reviewer's Important finding on the sync-gate lock split: a `blockedStream`
+    /// subscriber that cancels *synchronously*, from inside its own `receiveValue` handler, in
+    /// response to a value delivered through `publish(_:generation:)` (a `markBroadcast()`-triggered
+    /// emission -- NOT the synchronous subscribe-time seed, which bypasses `publish(_:generation:)`
+    /// entirely) drives Combine's `receiveCancel` synchronously on the SAME thread, still inside
+    /// `publish`'s lock critical section around `blockedSubject.send(_:)`. Before the lock split this
+    /// was a single `sendLock`: `subscriberDetached()`'s re-entrant `lock()` on that same,
+    /// already-held, non-recursive `NSLock` deadlocked the thread and left the lock forever held,
+    /// wedging the whole gate -- every later `currentResumeAt()` / `currentlyBlocked()` /
+    /// `markBroadcast()` / subscribe would hang too. After the split, `subscriberDetached()` only
+    /// ever touches `subscriptionLock`, a separate, uncontended lock, so the re-entrant call during
+    /// `send` no longer contends anything `publish()` holds.
+    ///
+    /// The risky calls run on a background `Task`, gated by expectations fulfilled from inside the
+    /// relevant closures, with the outer `fulfillment` below as the single bound on the whole
+    /// scenario: pre-fix, the synchronous `cancel()` deadlocks that Task's thread permanently, so
+    /// nothing after it -- including the second `markBroadcast()`, which needs the very same
+    /// still-held lock -- ever runs. The outer wait still times out cleanly rather than hanging the
+    /// test itself, because it only watches an `XCTestExpectation` object, independent of whether the
+    /// Task that would fulfill it is stuck. No wall sleeps anywhere.
+    func testSubscriberCancellingSynchronouslyDuringAPublishDoesNotWedgeTheGate() async throws {
+        let gate = makeGate(account: accountA, clock: TestClock(referenceDate))
+
+        var cancellable: AnyCancellable?
+        var received: [Bool] = []
+        let publishedValueCancelledSynchronously = expectation(
+            description: "the markBroadcast-triggered value was received and its synchronous cancel completed"
+        )
+        cancellable = gate.blockedStream.sink { value in
+            received.append(value)
+            // The seed (subscribe-time) value is delivered outside `publish(_:generation:)` and is
+            // deterministically `false` here (fresh gate, no resumeAt yet) -- only a `true` value can
+            // be the `markBroadcast()`-triggered publish this test targets.
+            if value {
+                cancellable?.cancel()
+                publishedValueCancelledSynchronously.fulfill()
+            }
+        }
+        XCTAssertEqual(received, [false], "precondition: the synchronous seed must be the unblocked value")
+
+        let secondSubscriberReceivedAValue = expectation(description: "a new subscriber after the scenario still receives a value")
+        let scenarioCompleted = expectation(description: "gate remains usable after the cancel-during-publish scenario")
+
+        Task {
+            // Triggers a recompute that publishes `true` (a live resumeAt now exists); the
+            // synchronous cancel above fires from inside that publish's `send`.
+            gate.markBroadcast()
+
+            // Pre-fix this never fires: the sink's `receiveValue` is stuck inside
+            // `cancellable?.cancel()` -> `subscriberDetached()` re-locking the same lock `publish()`
+            // is still holding.
+            await self.fulfillment(of: [publishedValueCancelledSynchronously], timeout: 5)
+            XCTAssertEqual(received, [false, true])
+
+            // The gate must not be wedged: a fresh `markBroadcast()` plus a brand-new subscriber must
+            // still work. Pre-fix, the lock is left permanently held by the deadlocked cancel above,
+            // so this direct, synchronous call would hang right here too.
+            gate.markBroadcast()
+            _ = gate.blockedStream.sink { _ in secondSubscriberReceivedAValue.fulfill() }
+            await self.fulfillment(of: [secondSubscriberReceivedAValue], timeout: 5)
+
+            scenarioCompleted.fulfill()
+        }
+
+        await fulfillment(of: [scenarioCompleted], timeout: 15)
+    }
+
     // MARK: - Tor client bootstrap caching
 
     /// Reproduces finding 8 directly: two concurrent `useTor` bootstraps must await the SAME cached

@@ -19,10 +19,11 @@ import Foundation
 /// the reactive `blockedStream`, by an injected `overdueProvider`). State is durably persisted to an
 /// atomically written JSON file, but every read in this process is served from an in-memory cache
 /// (see `cachedResumeAt`) -- the file exists for durability across launches, not as the read path.
-/// The other in-memory mutable state is the subscriber-gated ticker task (see `subscriberAttached()`)
-/// and the `sendLock`-guarded send-generation counters (see `publish(_:generation:)`); all of it is
-/// guarded by `sendLock`, so a `final class` is `@unchecked Sendable` without needing an actor hop to
-/// read the reactive stream. A corrupt or missing file reads as "no buffer".
+/// The other in-memory mutable state is the subscriber-gated ticker task (see `subscriberAttached()`,
+/// guarded by `subscriptionLock`) and the send-generation counters (see `publish(_:generation:)`,
+/// guarded by `emissionLock`); all of it is guarded by one lock or the other, so a `final class` is
+/// `@unchecked Sendable` without needing an actor hop to read the reactive stream. A corrupt or
+/// missing file reads as "no buffer".
 final class MigrationSyncGate: @unchecked Sendable {
     /// The persisted envelope: a schema version plus the epoch-seconds instant at which the privacy
     /// buffer elapses.
@@ -40,37 +41,60 @@ final class MigrationSyncGate: @unchecked Sendable {
     private let overdueProvider: @Sendable () async -> Bool
     private let logger: Logger
     private let blockedSubject: CurrentValueSubject<Bool, Never>
-    private var tickerTask: Task<Void, Never>?
 
-    /// Serializes every `blockedSubject.send` through `publish(_:generation:)` (ordered by
-    /// generation), the subscriber count that gates the ticker task, and the in-memory `resumeAt`
-    /// cache. `NSLock` rather than `OSAllocatedUnfairLock` (the usual preference for new locking
-    /// code): this package's deployment target (`Package.swift`: `.iOS(.v13)` / `.macOS(.v12)`) is
-    /// below `OSAllocatedUnfairLock`'s iOS 16 / macOS 13 floor, so this matches the plain-`NSLock`
+    /// Guards the send-generation counters (`nextGeneration`, `lastPublishedGeneration`) and the
+    /// in-memory `resumeAt` cache (`cachedResumeAt`) -- the funnel that computes and emits values on
+    /// `blockedSubject`. `publish(_:generation:)` holds this lock across the actual
+    /// `blockedSubject.send(_:)` call (Combine requires sends on a subject to be serialized). Kept
+    /// deliberately separate from `subscriptionLock` below -- see that property's doc for why.
+    /// `NSLock` rather than `OSAllocatedUnfairLock` (the usual preference for new locking code): this
+    /// package's deployment target (`Package.swift`: `.iOS(.v13)` / `.macOS(.v12)`) is below
+    /// `OSAllocatedUnfairLock`'s iOS 16 / macOS 13 floor, so this matches the plain-`NSLock`
     /// convention already used elsewhere in this codebase (see `ZcashRustBackend.rustInitLock`).
-    private let sendLock = NSLock()
+    private let emissionLock = NSLock()
     /// The generation handed out to the most recently *started* `recompute()`, and the newest
-    /// generation `publish(_:generation:)` has actually sent. Both guarded by `sendLock`.
+    /// generation `publish(_:generation:)` has actually sent. Both guarded by `emissionLock`.
     private var nextGeneration: UInt64 = 0
     private var lastPublishedGeneration: UInt64 = 0
 
-    /// Live subscriber count of `blockedStream`, guarded by `sendLock`. The ticker task runs only
-    /// while this is > 0: `subscriberAttached()` starts it on the 0 -> 1 transition,
-    /// `subscriberDetached()` cancels it on the 1 -> 0 transition. With zero subscribers the gate
-    /// does zero periodic FFI/sqlite work (finding 14).
-    private var subscriberCount = 0
-
-    /// The in-memory cache of the persisted privacy-buffer expiry, guarded by `sendLock`. Loaded once
-    /// from the gate file at init; `markBroadcast()` is the only writer thereafter (updates this cache
-    /// first, then persists to the file for durability only -- see `markBroadcast()`). Every read in
-    /// this process (`currentResumeAt()`, hence `currentlyBlocked(hasOverdue:)` and `recompute()`)
-    /// serves this cache rather than re-reading the file.
+    /// The in-memory cache of the persisted privacy-buffer expiry, guarded by `emissionLock`. Loaded
+    /// once from the gate file at init; `markBroadcast()` is the only writer thereafter (updates this
+    /// cache first, then persists to the file for durability only -- see `markBroadcast()`). Every
+    /// read in this process (`currentResumeAt()`, hence `currentlyBlocked(hasOverdue:)` and
+    /// `recompute()`) serves this cache rather than re-reading the file.
     ///
     /// A plain lock-guarded value suffices here, unlike `publish(_:generation:)`'s generation
     /// ordering: `markBroadcast()` is this gate's only writer, under the standing single-writer
     /// assumption that there is one `MigrationSyncGate` instance per account per process, so there is
     /// never a fresher write for a slower one to clobber.
     private var cachedResumeAt: Date?
+
+    /// Guards the subscriber count and the ticker task's start/stop state -- the bookkeeping for
+    /// `blockedStream`'s subscription lifecycle. Deliberately a SEPARATE lock from `emissionLock`:
+    /// Combine can invoke `receiveCancel` (-> `subscriberDetached()`) *synchronously, on the calling
+    /// thread*, when a subscriber cancels from inside its own value-handling closure -- including a
+    /// value just delivered by `publish(_:generation:)`, i.e. while that thread is still inside
+    /// `publish`'s `emissionLock` critical section around `blockedSubject.send(_:)`. If subscription
+    /// bookkeeping shared `emissionLock`, that re-entrant `lock()` would deadlock against itself
+    /// (`NSLock` is non-recursive) and wedge the gate permanently -- every later
+    /// `currentResumeAt()` / `currentlyBlocked()` / `markBroadcast()` / subscribe would then hang too,
+    /// since the thread that deadlocked never releases the lock it holds.
+    ///
+    /// The ordering rule this buys: `subscriberAttached()`, `subscriberDetached()`, `startTicking()`,
+    /// and `stopTicking()` touch only `subscriptionLock` and must never acquire `emissionLock`;
+    /// `publish(_:generation:)` and anything reachable from it while `emissionLock` is held (in
+    /// practice: only `blockedSubject.send(_:)`, and whatever a subscriber's synchronous callback
+    /// does in response) must never acquire `subscriptionLock`. No code path currently needs both
+    /// locks at once -- keep it that way rather than defining an acquisition order between them.
+    private let subscriptionLock = NSLock()
+    /// Live subscriber count of `blockedStream`, guarded by `subscriptionLock`. The ticker task runs
+    /// only while this is > 0: `subscriberAttached()` starts it on the 0 -> 1 transition,
+    /// `subscriberDetached()` cancels it on the 1 -> 0 transition. With zero subscribers the gate
+    /// does zero periodic FFI/sqlite work (finding 14).
+    private var subscriberCount = 0
+    /// The ticker task itself, guarded by `subscriptionLock` alongside `subscriberCount` -- see
+    /// `startTicking()` / `stopTicking()`.
+    private var tickerTask: Task<Void, Never>?
 
     /// Creates a gate rooted at `directory`, scoped to `accountUUID` by file name.
     ///
@@ -151,9 +175,9 @@ final class MigrationSyncGate: @unchecked Sendable {
     func markBroadcast() {
         let resumeAt = now().addingTimeInterval(bufferDuration)
 
-        sendLock.lock()
+        emissionLock.lock()
         cachedResumeAt = resumeAt
-        sendLock.unlock()
+        emissionLock.unlock()
 
         write(resumeAt: resumeAt)
         recomputeAsync()
@@ -163,8 +187,8 @@ final class MigrationSyncGate: @unchecked Sendable {
     /// active. Reflects the gate file's contents as of the last init or `markBroadcast()` in THIS
     /// process, not a fresh file read.
     func currentResumeAt() -> Date? {
-        sendLock.lock()
-        defer { sendLock.unlock() }
+        emissionLock.lock()
+        defer { emissionLock.unlock() }
         return cachedResumeAt
     }
 
@@ -206,29 +230,29 @@ final class MigrationSyncGate: @unchecked Sendable {
     /// Called (via `handleEvents`) whenever a new `blockedStream` subscription is established. On the
     /// 0 -> 1 transition, starts the ticker task -- see `subscriberCount`.
     private func subscriberAttached() {
-        sendLock.lock()
+        subscriptionLock.lock()
         subscriberCount += 1
         if subscriberCount == 1 {
             startTicking()
         }
-        sendLock.unlock()
+        subscriptionLock.unlock()
     }
 
     /// Called (via `handleEvents`) whenever a `blockedStream` subscription is cancelled. On the
     /// 1 -> 0 transition, cancels the ticker task -- see `subscriberCount`.
     private func subscriberDetached() {
-        sendLock.lock()
+        subscriptionLock.lock()
         subscriberCount -= 1
         if subscriberCount == 0 {
             stopTicking()
         }
-        sendLock.unlock()
+        subscriptionLock.unlock()
     }
 
-    /// Starts the ticker task. Only called with `sendLock` held, on the 0 -> 1 subscriber transition
-    /// (`subscriberAttached()`) -- creating the `Task` here is a cheap, non-suspending call, so doing
-    /// it under the lock is safe (no risk of deadlock: the task's own body only acquires `sendLock`
-    /// later, asynchronously, once it actually runs).
+    /// Starts the ticker task. Only called with `subscriptionLock` held, on the 0 -> 1 subscriber
+    /// transition (`subscriberAttached()`) -- creating the `Task` here is a cheap, non-suspending
+    /// call, so doing it under the lock is safe. No risk of deadlock either way: the task's own body
+    /// (`recompute()`) only ever acquires `emissionLock`, never `subscriptionLock`.
     private func startTicking() {
         tickerTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -241,8 +265,8 @@ final class MigrationSyncGate: @unchecked Sendable {
         }
     }
 
-    /// Stops the ticker task. Only called with `sendLock` held, on the 1 -> 0 subscriber transition
-    /// (`subscriberDetached()`).
+    /// Stops the ticker task. Only called with `subscriptionLock` held, on the 1 -> 0 subscriber
+    /// transition (`subscriberDetached()`).
     private func stopTicking() {
         tickerTask?.cancel()
         tickerTask = nil
@@ -262,26 +286,31 @@ final class MigrationSyncGate: @unchecked Sendable {
         publish(blocked, generation: generation)
     }
 
-    /// Snapshots this recompute's generation, under `sendLock`, at the moment it *starts* -- before
-    /// the `overdueProvider` suspension point -- so `publish(_:generation:)` can later tell whether a
-    /// later-started recompute has already published.
+    /// Snapshots this recompute's generation, under `emissionLock`, at the moment it *starts* --
+    /// before the `overdueProvider` suspension point -- so `publish(_:generation:)` can later tell
+    /// whether a later-started recompute has already published.
     private func drawNextGeneration() -> UInt64 {
-        sendLock.lock()
-        defer { sendLock.unlock() }
+        emissionLock.lock()
+        defer { emissionLock.unlock() }
 
         nextGeneration += 1
         return nextGeneration
     }
 
-    /// The single funnel every `blockedSubject.send` goes through. Atomically (under `sendLock`)
+    /// The single funnel every `blockedSubject.send` goes through. Atomically (under `emissionLock`)
     /// checks freshness and sends: `generation` was snapshotted when the calling `recompute()`
     /// started, so if a *later*-started recompute has already published (`lastPublishedGeneration` is
     /// newer), this send is stale and is silently dropped instead of overwriting the fresher value.
     /// Serializing the actual `.send()` call here also satisfies Combine's requirement that sends on
     /// a subject not race.
+    ///
+    /// Holding `emissionLock` across `send(_:)` is safe with respect to `subscriptionLock` even
+    /// though `send(_:)` can synchronously re-enter this instance (a subscriber cancelling from
+    /// inside its own value handler, see `subscriptionLock`'s doc): the only re-entrant call that path
+    /// reaches is `subscriberDetached()`, which acquires `subscriptionLock`, never this lock.
     private func publish(_ blocked: Bool, generation: UInt64) {
-        sendLock.lock()
-        defer { sendLock.unlock() }
+        emissionLock.lock()
+        defer { emissionLock.unlock() }
 
         guard generation > lastPublishedGeneration else {
             return
