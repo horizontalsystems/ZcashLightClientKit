@@ -593,6 +593,10 @@ public enum ZcashError: Equatable, Error {
     /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.
     /// ZRUST0122
     case migrationInvalidTxId(_ txId: String)
+    /// The migration engine failed to record a successfully submitted broadcast. The broadcast DID land and the privacy sync gate is already marked; the engine reconciles the transfer on a later execution attempt (a duplicate re-submission records as success) or when the mined transaction is scanned.
+    /// - `error` is the underlying failure from ZcashRustBackend.migrationRecordTransferResult.
+    /// ZRUST0124
+    case migrationRecordFailedAfterBroadcast(_ error: Error)
     /// SQLite query failed when fetching all accounts from the database.
     /// - `sqliteError` is error produced by SQLite library.
     /// ZADAO0001
@@ -1035,6 +1039,7 @@ public enum ZcashError: Equatable, Error {
         case .rustMigrationPendingTransferProposal: return "Error from rust layer when calling ZcashRustBackend.migrationPendingTransferProposal"
         case .migrationTorUnavailable: return "Tor was requested for a migration broadcast but could not be established."
         case .migrationInvalidTxId: return "The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult."
+        case .migrationRecordFailedAfterBroadcast: return "The migration engine failed to record a successfully submitted broadcast. The broadcast DID land and the privacy sync gate is already marked; the engine reconciles the transfer on a later execution attempt (a duplicate re-submission records as success) or when the mined transaction is scanned."
         case .accountDAOGetAll: return "SQLite query failed when fetching all accounts from the database."
         case .accountDAOGetAllCantDecode: return "Fetched accounts from SQLite but can't decode them."
         case .accountDAOFindBy: return "SQLite query failed when seaching for accounts in the database."
@@ -1284,6 +1289,7 @@ public enum ZcashError: Equatable, Error {
         case .rustMigrationPendingTransferProposal: return .rustMigrationPendingTransferProposal
         case .migrationTorUnavailable: return .migrationTorUnavailable
         case .migrationInvalidTxId: return .migrationInvalidTxId
+        case .migrationRecordFailedAfterBroadcast: return .migrationRecordFailedAfterBroadcast
         case .accountDAOGetAll: return .accountDAOGetAll
         case .accountDAOGetAllCantDecode: return .accountDAOGetAllCantDecode
         case .accountDAOFindBy: return .accountDAOFindBy

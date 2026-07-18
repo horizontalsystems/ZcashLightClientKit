@@ -619,6 +619,10 @@ enum ZcashErrorDefinition {
     /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.
     // sourcery: code="ZRUST0122"
     case migrationInvalidTxId(_ txId: String)
+    /// The migration engine failed to record a successfully submitted broadcast. The broadcast DID land and the privacy sync gate is already marked; the engine reconciles the transfer on a later execution attempt (a duplicate re-submission records as success) or when the mined transaction is scanned.
+    /// - `error` is the underlying failure from ZcashRustBackend.migrationRecordTransferResult.
+    // sourcery: code="ZRUST0124"
+    case migrationRecordFailedAfterBroadcast(_ error: Error)
 
     // MARK: - Account DAO
 

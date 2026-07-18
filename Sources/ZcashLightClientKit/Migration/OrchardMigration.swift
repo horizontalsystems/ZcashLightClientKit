@@ -236,11 +236,18 @@ public actor OrchardMigration {
     /// Signs, extracts, broadcasts, and records the note-split transaction, returning the broadcast
     /// outcome.
     ///
-    /// Composition: sign the split, extract the broadcast bytes, broadcast once, record the mapped
-    /// result, and — only on success — start the privacy buffer. A transport failure or a server
-    /// rejection is *returned* as a ``MigrationTransferResult`` (and recorded first); only a
-    /// pre-broadcast failure throws (a signing error, or ``ZcashError/migrationTorUnavailable`` when
-    /// `options.useTor` is set and Tor cannot be established).
+    /// Composition: sign the split, extract the broadcast bytes, broadcast once, and — only on a
+    /// success outcome — start the privacy buffer, *before* recording the mapped result: the gate
+    /// marks on submit success, independent of record bookkeeping. A transport failure or a server
+    /// rejection is *returned* as a ``MigrationTransferResult`` (and recorded first, gate untouched).
+    ///
+    /// Throws: a pre-broadcast failure throws untouched (a signing error, or
+    /// ``ZcashError/migrationTorUnavailable`` when `options.useTor` is set and Tor cannot be
+    /// established — nothing was broadcast and nothing is recorded). A record failure *after* a
+    /// successful broadcast throws ``ZcashError/migrationRecordFailedAfterBroadcast(_:)`` — the
+    /// broadcast DID land and the privacy buffer is already running; the failure is transient from
+    /// the migration's point of view, because a later execution window self-heals (re-submitting
+    /// draws a duplicate rejection, which records as success).
     ///
     /// Broadcast flows are single-flight on this actor: when another broadcast-performing call
     /// (this method or ``executeNextPendingTransfer(options:)``) is in flight, this call first waits
@@ -297,9 +304,14 @@ public actor OrchardMigration {
     /// Broadcasts the next height-due transfer, or returns `nil` when nothing is currently due.
     ///
     /// Composition mirrors ``submitNoteSplit(proposal:usk:options:)``: fetch the next due transfer
-    /// (nil ⇒ return nil, leaving the gate untouched), extract, broadcast once, record the mapped
-    /// result, and start the privacy buffer only on success. Transport/rejection outcomes are
-    /// returned (recorded first); only pre-broadcast failures throw.
+    /// (nil ⇒ return nil, leaving the gate untouched), extract, broadcast once, and — only on a
+    /// success outcome — start the privacy buffer, *before* recording the mapped result: the gate
+    /// marks on submit success, independent of record bookkeeping. Transport/rejection outcomes are
+    /// returned (recorded first, gate untouched). Pre-broadcast failures throw untouched; a record
+    /// failure *after* a successful broadcast throws
+    /// ``ZcashError/migrationRecordFailedAfterBroadcast(_:)`` — the broadcast DID land and the
+    /// privacy buffer is already running; a later execution window self-heals the engine state
+    /// (re-submitting draws a duplicate rejection, which records as success).
     ///
     /// Broadcast flows are single-flight on this actor: when another broadcast-performing call
     /// (this method or ``submitNoteSplit(proposal:usk:options:)``) is in flight, this call first
@@ -460,9 +472,13 @@ public actor OrchardMigration {
     }
 
     /// Shared broadcast/record composition for a prepared transfer: extract the broadcast bytes,
-    /// broadcast once to the resolved endpoint, record the mapped result, and start the privacy
-    /// buffer only on success. Transport/rejection outcomes return a recorded result; only
-    /// pre-broadcast failures throw.
+    /// broadcast once to the resolved endpoint, and classify the outcome. On a success outcome the
+    /// privacy buffer starts *before* the result is recorded — ``MigrationSyncGate/markBroadcast()``
+    /// is a non-throwing local write, and a record failure after a real broadcast must never skip
+    /// the buffer; a record failure on that path throws
+    /// ``ZcashError/migrationRecordFailedAfterBroadcast(_:)``. Non-success outcomes are recorded
+    /// first and returned with the gate untouched (only success outcomes mark it, unchanged); only
+    /// pre-broadcast failures throw untouched.
     private func broadcastAndRecord(
         prepared: PreparedMigrationTransfer,
         options: MigrationNetworkPrivacyOptions
@@ -475,9 +491,18 @@ public actor OrchardMigration {
             useTor: options.useTor
         )
         let result = MigrationBroadcaster.map(outcome: outcome, successTxId: prepared.txid.toHexStringTxId())
-        try await welding.migrationRecordTransferResult(transferId: prepared.id, result: result, for: accountUUID)
         if case MigrationTransferResult.success = result {
+            // The broadcast landed (or a duplicate rejection proved an earlier one did): start the
+            // privacy buffer first, so a record failure cannot skip it.
             syncGate.markBroadcast()
+            do {
+                try await welding.migrationRecordTransferResult(transferId: prepared.id, result: result, for: accountUUID)
+            } catch {
+                logger.error("OrchardMigration: failed to record a successfully submitted broadcast: \(error)")
+                throw ZcashError.migrationRecordFailedAfterBroadcast(error)
+            }
+        } else {
+            try await welding.migrationRecordTransferResult(transferId: prepared.id, result: result, for: accountUUID)
         }
         return result
     }

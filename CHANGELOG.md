@@ -28,12 +28,17 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   privacy gate (`isSyncBlocked()` / `syncBlockedStream`, persisted per account,
   `OrchardMigration.privacySyncBufferDuration`). `OrchardMigration.ironwoodActivationHeight(for:)`
   exposes the NU6.3 activation height so hosts can stop hardcoding it. New error codes
-  ZRUST0098–ZRUST0108 and ZRUST0111–ZRUST0123. Schedule persistence after commit is the host's
+  ZRUST0098–ZRUST0108 and ZRUST0111–ZRUST0124. Schedule persistence after commit is the host's
   responsibility: the SDK deliberately keeps no local copy of the committed proposal list.
   - Duplicate re-submissions self-heal: a submit rejection identifying the transaction as already
     known (zcashd's already-in-chain code −27, or the already-in-block-chain/mempool-duplicate
     reject messages) is recorded as success, so a retried broadcast whose first attempt actually
     landed completes the transfer instead of parking the migration on a bogus failure.
+  - A record failure after a successful broadcast no longer skips the 10-minute privacy buffer:
+    the sync gate marks the moment the submit outcome is a success, before the engine records the
+    result, and the call then throws the distinguishable
+    `ZcashError.migrationRecordFailedAfterBroadcast` (ZRUST0124) — transient, since a later
+    execution window self-heals via the duplicate-rejection→success mapping.
 - Ironwood (NU6.3) receive/sync readiness. The lightwalletd protocol gains the Ironwood fields
   (`CompactTx.ironwoodActions`, `ChainMetadata.ironwoodCommitmentTreeSize`, `TreeState.ironwoodTree`,
   `ShieldedProtocol.ironwood`); `UpdateSubtreeRootsAction` fetches and stores Ironwood subtree roots

@@ -42,12 +42,12 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
 
     // MARK: - submitNoteSplit composition
 
-    /// Proves the full `sign -> extract -> broadcast -> record -> gate marked` order for the
+    /// Proves the full `sign -> extract -> broadcast -> gate marked -> record` order for the
     /// success path, and that the mapped result is returned. The `record` closure additionally
-    /// asserts the gate is still unmarked at the moment it runs, pinning "record happens strictly
-    /// before the gate is marked" without needing the gate itself to participate in the order
-    /// recorder.
-    func testSubmitNoteSplitOrdersSignExtractBroadcastRecordThenMarksGateOnSuccess() async throws {
+    /// asserts the gate is already marked at the moment it runs, pinning "the privacy gate marks
+    /// strictly before record" — the buffer protects a landed broadcast even when the engine's
+    /// record bookkeeping subsequently fails.
+    func testSubmitNoteSplitOrdersSignExtractBroadcastMarksGateThenRecordsOnSuccess() async throws {
         let recorder = CompositionOrderRecorder()
         let proposal = NoteSplitProposal(outputNotes: [Zatoshi(100_000)], fee: Zatoshi(5_000))
         let prepared = makePreparedTransfer(id: "split-0")
@@ -69,8 +69,8 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
             recorder.record("record")
             XCTAssertEqual(transferId, prepared.id)
             XCTAssertEqual(result, MigrationTransferResult.success(txId: prepared.txid.toHexStringTxId()))
-            // Ordering proof: record must run before the gate is marked.
-            XCTAssertNil(self.gate.currentResumeAt())
+            // Ordering proof: the gate must already be marked when record runs.
+            XCTAssertNotNil(self.gate.currentResumeAt())
         }
 
         let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
@@ -238,6 +238,81 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
 
         XCTAssertEqual(broadcaster.receivedCalls.count, 1)
         XCTAssertEqual(broadcaster.receivedCalls.first?.endpoint, overrideEndpoint)
+    }
+
+    // MARK: - Record failure after a successful broadcast
+
+    /// When the broadcast succeeded but recording the result throws, the privacy gate must already
+    /// be marked (the broadcast DID land — the 10-minute buffer protects it independently of engine
+    /// bookkeeping), and the call must surface the distinguishable
+    /// `migrationRecordFailedAfterBroadcast` so the host knows the engine reconciles later.
+    func testExecuteNextPendingTransferRecordThrowAfterSuccessfulBroadcastMarksGateAndThrowsWrapped() async throws {
+        let prepared = makePreparedTransfer(id: "transfer-1")
+        welding.migrationNextDueTransferForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForThrowableError = StubEngineError()
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        do {
+            _ = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+            XCTFail("Expected migrationRecordFailedAfterBroadcast to be thrown")
+        } catch ZcashError.migrationRecordFailedAfterBroadcast {
+            // expected
+        } catch {
+            XCTFail("Expected migrationRecordFailedAfterBroadcast but got \(error)")
+        }
+
+        XCTAssertEqual(broadcaster.receivedCalls.count, 1)
+        XCTAssertNotNil(gate.currentResumeAt(), "a real broadcast must start the privacy buffer even when recording fails")
+    }
+
+    /// The sibling of the test above for the other public broadcast flow.
+    func testSubmitNoteSplitRecordThrowAfterSuccessfulBroadcastMarksGateAndThrowsWrapped() async throws {
+        let proposal = NoteSplitProposal(outputNotes: [Zatoshi(100_000)], fee: Zatoshi(5_000))
+        welding.migrationSignNoteSplitProposalUskForReturnValue = makePreparedTransfer(id: "split-0")
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x02, 0x03])
+        welding.migrationRecordTransferResultTransferIdResultForThrowableError = StubEngineError()
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        do {
+            _ = try await migration.submitNoteSplit(
+                proposal: proposal,
+                usk: usk,
+                options: MigrationNetworkPrivacyOptions(useTor: false)
+            )
+            XCTFail("Expected migrationRecordFailedAfterBroadcast to be thrown")
+        } catch ZcashError.migrationRecordFailedAfterBroadcast {
+            // expected
+        } catch {
+            XCTFail("Expected migrationRecordFailedAfterBroadcast but got \(error)")
+        }
+
+        XCTAssertNotNil(gate.currentResumeAt(), "a real broadcast must start the privacy buffer even when recording fails")
+    }
+
+    /// A record failure on a non-success outcome (here a transport error — nothing verifiably
+    /// landed) propagates the raw error unwrapped and the gate stays untouched: the
+    /// record-failed-after-broadcast contract is reserved for outcomes that map to success.
+    func testExecuteNextPendingTransferRecordThrowOnTransportErrorPropagatesRawAndLeavesGateUntouched() async throws {
+        let prepared = makePreparedTransfer(id: "transfer-1")
+        welding.migrationNextDueTransferForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForThrowableError = StubEngineError()
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.transportError))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        do {
+            _ = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+            XCTFail("Expected the raw record error to be rethrown")
+        } catch is StubEngineError {
+            // expected
+        } catch {
+            XCTFail("Expected StubEngineError but got \(error)")
+        }
+
+        XCTAssertNil(gate.currentResumeAt())
     }
 
     // MARK: - Broadcast single-flight

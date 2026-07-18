@@ -313,6 +313,8 @@ public enum ZcashErrorCode: String {
     case migrationTorUnavailable = "ZRUST0121"
     /// The `txId` hex string carried by `MigrationTransferResult.success` did not decode to a 32-byte transaction id when calling ZcashRustBackend.migrationRecordTransferResult.
     case migrationInvalidTxId = "ZRUST0122"
+    /// The migration engine failed to record a successfully submitted broadcast. The broadcast DID land and the privacy sync gate is already marked; the engine reconciles the transfer on a later execution attempt (a duplicate re-submission records as success) or when the mined transaction is scanned.
+    case migrationRecordFailedAfterBroadcast = "ZRUST0124"
     /// SQLite query failed when fetching all accounts from the database.
     case accountDAOGetAll = "ZADAO0001"
     /// Fetched accounts from SQLite but can't decode them.
