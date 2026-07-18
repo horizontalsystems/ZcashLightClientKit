@@ -182,6 +182,188 @@ final class MigrationLogicTests: ZcashTestCase {
         XCTAssertEqual(countAfterQuietPeriod, countAfterCancel, "the ticker must stop once the last subscriber detaches")
     }
 
+    // MARK: - Blocked stream behavior (finding 13)
+
+    /// Subscribe-time value, "unblocked" half: a fresh gate -- no gate file yet -- seeds `false` on
+    /// the very first (synchronous, subscribe-time) emission. Complements
+    /// `testBlockedStreamSubscribeTimeSeedIsTrueWhenAlreadyLiveInTheGateFileAtInit` below (the "blocked"
+    /// half of the same behavior). Synchronous (not `async`): the assertion runs before the ticker
+    /// (started by this very subscription) gets a chance to schedule its first recompute, so there is
+    /// no race with the seed being the only value observed.
+    func testBlockedStreamSubscribeTimeSeedIsFalseForAFreshGateWithNoBuffer() {
+        let gate = makeGate(account: accountA, clock: TestClock(referenceDate))
+
+        var received: [Bool] = []
+        let cancellable = gate.blockedStream.sink { received.append($0) }
+        defer { cancellable.cancel() }
+
+        XCTAssertEqual(received, [false])
+    }
+
+    /// Subscribe-time value, "blocked" half: when the gate file already carries a live privacy buffer
+    /// at init -- a second gate instance over a file a prior instance already wrote via
+    /// `markBroadcast()`, standing in for a relaunch mid-buffer -- the very first (synchronous)
+    /// emission is `true`, without waiting for any tick. Exercises `MigrationSyncGate`'s documented
+    /// init-time seed (loads `cachedResumeAt` from the file once, then seeds `blockedSubject` from it)
+    /// through the public `blockedStream`, complementing `testMemoryCacheHonorsAPreExistingFileValueAtInit`
+    /// above (which checks the same init-time load via `currentResumeAt()`/`currentlyBlocked(hasOverdue:)`
+    /// rather than the stream).
+    func testBlockedStreamSubscribeTimeSeedIsTrueWhenAlreadyLiveInTheGateFileAtInit() {
+        let clock = TestClock(referenceDate)
+        let firstLaunchGate = makeGate(account: accountA, clock: clock)
+        firstLaunchGate.markBroadcast()
+
+        let secondLaunchGate = makeGate(account: accountA, clock: clock)
+        var received: [Bool] = []
+        let cancellable = secondLaunchGate.blockedStream.sink { received.append($0) }
+        defer { cancellable.cancel() }
+
+        XCTAssertEqual(received, [true])
+    }
+
+    /// Emission after `markBroadcast()`: a subscriber already attached before a broadcast must
+    /// receive the fresh `true` value promptly, without waiting for the periodic ticker -- pinned by
+    /// using a `tickInterval` far longer than the test's timeout, so only `markBroadcast()`'s own
+    /// `recomputeAsync()` call (never a coincidental tick) can possibly deliver it.
+    ///
+    /// Canary (R3-D report): commenting out `recomputeAsync()` inside `markBroadcast()` makes this
+    /// test time out and fail red, since with that line gone nothing would ever publish a fresh value
+    /// before the next tick 3600 s away.
+    func testBlockedStreamEmitsTrueAfterMarkBroadcastWithoutWaitingForATick() async throws {
+        let clock = TestClock(referenceDate)
+        let gate = MigrationSyncGate(
+            directory: testGeneralStorageDirectory,
+            accountUUID: accountA,
+            bufferDuration: buffer,
+            // Long enough that no real tick can plausibly fire during this test's timeout below.
+            tickInterval: 3600,
+            now: { clock.now },
+            overdueProvider: { false },
+            logger: logger
+        )
+
+        var received: [Bool] = []
+        let trueReceivedWithNoTick = expectation(description: "true received promptly after markBroadcast, with no tick possible")
+        let cancellable = gate.blockedStream.sink { value in
+            received.append(value)
+            if value { trueReceivedWithNoTick.fulfill() }
+        }
+        defer { cancellable.cancel() }
+        XCTAssertEqual(received, [false], "precondition: fresh gate seeds false")
+
+        gate.markBroadcast()
+
+        await fulfillment(of: [trueReceivedWithNoTick], timeout: 5)
+        XCTAssertEqual(received, [false, true])
+    }
+
+    /// Tick re-evaluation, "overdue flips on" half: the ticker's OWN periodic re-evaluation -- not a
+    /// `markBroadcast()` -- must pick up an `overdueProvider` answer that flips from `false` to `true`
+    /// between ticks. `GatedOverdueProvider` (already used by
+    /// `testStaleRecomputeIsDroppedInFavorOfAFresherPublishedValue` above) pre-queues both ticks'
+    /// answers so each `next()` call resolves immediately -- no suspension, no `Task.sleep` in this
+    /// test -- while the real (short) `tickInterval` is what actually paces the two ticks.
+    func testBlockedStreamTickEmitsTrueAfterOverdueProviderFlipsFromFalseToTrue() async throws {
+        let provider = GatedOverdueProvider()
+        await provider.queue(false) // generation 1 (the ticker's startup recompute): agrees with the seed
+        await provider.queue(true) // generation 2 (the next tick): the flip
+        let fixedNow = referenceDate
+        let gate = MigrationSyncGate(
+            directory: testGeneralStorageDirectory,
+            accountUUID: accountA,
+            bufferDuration: buffer,
+            tickInterval: 0.02,
+            now: { fixedNow },
+            overdueProvider: { await provider.next() },
+            logger: logger
+        )
+
+        var received: [Bool] = []
+        let trueReceived = expectation(description: "a tick observed the overdueProvider flip to true")
+        let cancellable = gate.blockedStream.sink { value in
+            received.append(value)
+            if value { trueReceived.fulfill() }
+        }
+        defer { cancellable.cancel() }
+
+        await fulfillment(of: [trueReceived], timeout: 5)
+        XCTAssertEqual(received, [false, true])
+    }
+
+    /// Tick re-evaluation, "buffer expires" half: with a live buffer already seeded at subscribe time
+    /// (so the gate reads `true`) and nothing ever overdue, advancing the INJECTED clock past the
+    /// persisted `resumeAt` must have the next tick re-evaluate to `false`. Uses a fresh gate over a
+    /// file a prior instance already wrote via `markBroadcast()` (rather than calling
+    /// `markBroadcast()` on the gate under test) precisely so the `true` -> `false` transition
+    /// observed here is unambiguously a TICK's doing, not another `markBroadcast()`-triggered
+    /// recompute -- that path is `testBlockedStreamEmitsTrueAfterMarkBroadcastWithoutWaitingForATick`
+    /// above.
+    func testBlockedStreamTickEmitsFalseOnceTheInjectedClockPassesBufferExpiry() async throws {
+        let clock = TestClock(referenceDate)
+        let firstLaunchGate = makeGate(account: accountA, clock: clock)
+        firstLaunchGate.markBroadcast()
+
+        let gate = MigrationSyncGate(
+            directory: testGeneralStorageDirectory,
+            accountUUID: accountA,
+            bufferDuration: buffer,
+            tickInterval: 0.02,
+            now: { clock.now },
+            overdueProvider: { false },
+            logger: logger
+        )
+
+        var received: [Bool] = []
+        let falseAfterExpiry = expectation(description: "a tick re-evaluates false once the buffer has expired")
+        let cancellable = gate.blockedStream.sink { value in
+            received.append(value)
+            if value == false { falseAfterExpiry.fulfill() }
+        }
+        defer { cancellable.cancel() }
+        XCTAssertEqual(received, [true], "precondition: the live buffer seeds true at subscribe time")
+
+        // Advance the injected clock past the persisted resumeAt; nothing is overdue, so the next
+        // tick must re-evaluate to false.
+        clock.now = referenceDate.addingTimeInterval(buffer + 1)
+
+        await fulfillment(of: [falseAfterExpiry], timeout: 5)
+        XCTAssertEqual(received, [true, false])
+    }
+
+    /// Duplicate collapse: several ticks that all agree with the already-published value must not
+    /// produce any additional emissions -- pins `.removeDuplicates()` in `blockedStream`'s pipeline.
+    /// Reuses `CallCountingOverdueProvider` (already used by `testTickerTicksOnlyWhileSubscribed`
+    /// above) to prove multiple recomputes actually ran, rather than merely that nothing arrived
+    /// because nothing ticked.
+    func testBlockedStreamCollapsesConsecutiveIdenticalTickEvaluationsIntoNoExtraEmissions() async throws {
+        let counter = CallCountingOverdueProvider()
+        let tickedAtLeastThreeTimes = expectation(description: "the ticker evaluates at least three times")
+        let fixedNow = referenceDate
+        let gate = MigrationSyncGate(
+            directory: testGeneralStorageDirectory,
+            accountUUID: accountA,
+            bufferDuration: buffer,
+            tickInterval: 0.02,
+            now: { fixedNow },
+            overdueProvider: {
+                let count = await counter.increment()
+                if count == 3 { tickedAtLeastThreeTimes.fulfill() }
+                // No buffer, never overdue: every tick agrees with the fresh-gate seed.
+                return false
+            },
+            logger: logger
+        )
+
+        var received: [Bool] = []
+        let cancellable = gate.blockedStream.sink { received.append($0) }
+        defer { cancellable.cancel() }
+        XCTAssertEqual(received, [false], "precondition: fresh gate seeds false")
+
+        await fulfillment(of: [tickedAtLeastThreeTimes], timeout: 5)
+
+        XCTAssertEqual(received, [false], "three ticks agreeing with the seed must not add any emissions")
+    }
+
     // MARK: - Concurrent send serialization
 
     /// Reproduces finding 7's race directly: the ticker's very first recompute -- generation 1,
