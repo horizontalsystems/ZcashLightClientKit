@@ -240,6 +240,39 @@ final class OrchardMigrationCompositionTests: ZcashTestCase {
         XCTAssertEqual(broadcaster.receivedCalls.first?.endpoint, overrideEndpoint)
     }
 
+    // MARK: - Txid byte order (welding record path)
+
+    /// Finding 12: pins the EXACT bytes `migrationRecordTransferResult` receives across the welding
+    /// record boundary, using an ascending, asymmetric txid fixture -- reversing it changes every
+    /// byte, so a byte-order regression cannot hide the way it could behind this file's other tests'
+    /// symmetric `makePreparedTransfer`/`Data(repeating: 0xAB, count: 32)` fixture (reversing 32
+    /// identical bytes is a no-op; those tests would stay green even if the byte-order reversal
+    /// silently dropped out of `OrchardMigration.broadcastAndRecord`).
+    ///
+    /// `expectedDisplayTxId` is hand-derived from the documented convention (reverse `prepared.txid`'s
+    /// byte order, then hex-encode -- see `PreparedMigrationTransfer.txid` and
+    /// `MigrationTransferResult.success`'s doc comments) independently of `Data.toHexStringTxId()`,
+    /// not produced by running it and pasting the output. See `TxIdTests` for the same convention
+    /// pinned directly against the conversion helpers themselves, off the actor.
+    func testExecuteNextPendingTransferRecordsTheDocumentedByteOrderForAnAsymmetricTxId() async throws {
+        let rawTxId: [UInt8] = (0..<32).map { UInt8($0) }
+        let expectedDisplayTxId = "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100"
+        let prepared = PreparedMigrationTransfer(id: "transfer-1", txid: Data(rawTxId), pczt: Data([0x01, 0x02]))
+        welding.migrationNextDueTransferForReturnValue = prepared
+        welding.migrationExtractBroadcastTxPcztForReturnValue = Data([0x07])
+        welding.migrationRecordTransferResultTransferIdResultForClosure = { _, _, _ in }
+        let broadcaster = ScriptedBroadcaster(script: .outcome(.submitted))
+        let migration = makeMigration(broadcaster: broadcaster)
+
+        let result = try await migration.executeNextPendingTransfer(options: MigrationNetworkPrivacyOptions(useTor: false))
+
+        XCTAssertEqual(result, MigrationTransferResult.success(txId: expectedDisplayTxId))
+        XCTAssertEqual(
+            welding.migrationRecordTransferResultTransferIdResultForReceivedArguments?.result,
+            MigrationTransferResult.success(txId: expectedDisplayTxId)
+        )
+    }
+
     // MARK: - Record failure after a successful broadcast
 
     /// When the broadcast succeeded but recording the result throws, the privacy gate must already

@@ -169,7 +169,11 @@ final class MigrationFFITests: XCTestCase {
     /// `MigrationError::InvalidState(NoActiveRun)` -- a deterministic, sync-independent throw (this
     /// path never touches the wallet schema at all). Uses `.networkError` rather than `.success` to
     /// keep the test focused on the "no active run" contract, sidestepping the unrelated txid-hex
-    /// validation `.success` carries (see MigrationLogicTests/t4-report for that).
+    /// validation `.success` carries (see `TxIdTests.testTxIdStringRoundTripsThroughRawBytesForAnAsymmetricFixture`
+    /// / `testTxIdRawBytesRoundTripThroughDisplayHexStringForAnAsymmetricFixture` for the conversion
+    /// helpers themselves, and
+    /// `OrchardMigrationCompositionTests.testExecuteNextPendingTransferRecordsTheDocumentedByteOrderForAnAsymmetricTxId`
+    /// for that validation exercised through this same welding record path).
     func testRecordTransferResultWithNoActiveRunThrows() async throws {
         do {
             try await rustBackend.migrationRecordTransferResult(
