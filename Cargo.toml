@@ -37,7 +37,7 @@ zcash_protocol = { version = "0.10", features = ["local-consensus"] }
 # Not on crates.io yet — lives only on the `michal/ironwood-migration` line of
 # zcash/librustzcash. Direct git dependency at the same rev as the
 # [patch.crates-io] family below so the whole graph stays one family instance.
-zcash_pool_migration = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
+zcash_pool_migration = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
 zcash_script = "0.4"
 zip32 = "0.2"
 pczt = { version = "0.8.0-rc.1", features = ["prover"] }
@@ -129,15 +129,23 @@ zcash_voting = { git = "https://github.com/zodl-inc/zcash_voting.git", rev = "46
 # one move together with the `zcash_pool_migration` dependency; delete the
 # librustzcash-family patch entries below once the family reaches a 0.24-era
 # crates.io release.
-equihash = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-f4jumble = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-pczt = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zcash_client_backend = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
-zip321 = { git = "https://github.com/zcash/librustzcash", rev = "5115cf26da590a3d610446f1d926ff7f2873c9d1" }
+#
+# [2026-07-23] Local hotfix pin: 81152f63 = 5115cf26 (michal/ironwood-migration tip) +
+# cherry-picked upstream PR #2642 "Make Step::orchard_action_count NU6.3-aware" (merged to
+# main 07-17, absent from the michal branch). Without it proposeImmediateMigration
+# understates the ZIP-317 fee by one action and signAndStore fails with InsufficientFunds.
+# Plus one local commit: the immediate-sweep fee probe reserves the change action (the
+# sign-path proposal prices an Orchard change output the no-change probe never sees).
+# Repo: https://github.com/horizontalsystems/librustzcash, branch hs/ironwood-migration-fix2642.
+equihash = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+f4jumble = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+pczt = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zcash_address = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zcash_client_backend = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zcash_client_sqlite = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zcash_encoding = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zcash_keys = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zcash_primitives = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zcash_protocol = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zcash_transparent = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
+zip321 = { git = "https://github.com/horizontalsystems/librustzcash", rev = "81152f6363b7d15fe111b9a4e573167059ba2f72" }
